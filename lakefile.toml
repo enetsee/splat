@@ -1,0 +1,10 @@
+name = "splat"
+version = "0.1.0"
+defaultTargets = ["splat"]
+
+[[lean_lib]]
+name = "Splat"
+
+[[lean_exe]]
+name = "splat"
+root = "Main"
