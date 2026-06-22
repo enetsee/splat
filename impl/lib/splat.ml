@@ -4,7 +4,7 @@ open Repr
 (* == Row helpers =========================================================== *)
 
 module Row_help = struct
-  let solve_except (elems : Row.Splat_elem.t list) (row_var : Row_var.t) env =
+  let solve_all_except (elems : Row.Splat_elem.t list) (row_var : Row_var.t) env =
     List.map elems ~f:(function
       | Row.Splat_elem.Flex v when not (Row_var.equal v row_var) ->
         (* TODO: use the current solution *)
@@ -13,7 +13,7 @@ module Row_help = struct
   ;;
 
   (* Send EVERY row variable in [row] to the empty row, making it concrete. *)
-  let empty_row_vars (row : Row.t) : Row.t =
+  let solve_all (row : Row.t) : Row.t =
     match row with
     | Row.Row_simple _ -> row
     | Row.Row_splat { elems } ->
@@ -353,8 +353,8 @@ and subrow_infer_sub
          (* shouldn't happen: [row_var] came from [sub] *)
          loop row_vars acc env
        | Some (pre, post) ->
-         let pre = Row_help.solve_except pre row_var env in
-         let post = Row_help.solve_except post row_var env in
+         let pre = Row_help.solve_all_except pre row_var env in
+         let post = Row_help.solve_all_except post row_var env in
          let sub_pre = Row.(canon @@ splat pre)
          and sub_post = Row.(canon @@ splat post) in
          let env, prop =
@@ -517,8 +517,8 @@ and subrow_infer_super
          (* shouldn't happen: [row_var] came from [super] *)
          loop row_vars acc env
        | Some (pre, post) ->
-         let pre = Row_help.solve_except pre row_var env in
-         let post = Row_help.solve_except post row_var env in
+         let pre = Row_help.solve_all_except pre row_var env in
+         let post = Row_help.solve_all_except post row_var env in
          let super_pre = Row.(canon @@ splat pre)
          and super_post = Row.(canon @@ splat post) in
          let env, prop =
@@ -688,16 +688,16 @@ and subrow_infer_sub_super
      the one-sided solvers: send the OTHER side's variables to the empty row (making
      it concrete), then solve this side against it.  This is sound but DECOUPLED — the
      cross-side ?ρ_sub ↔ ?ρ_super coupling is dropped (recovering it is the pending
-     [solve_except] / [empty_row_vars] upgrade: substitute each variable's current
+     [solve_all_except] / [solve_all] upgrade: substitute each variable's current
      bound rather than empty). *)
   let env, prop_sub =
-    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.empty_row_vars super) env
+    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super) env
   in
   if Prop.is_invalid prop_sub
   then env, prop_sub
   else (
     let env, prop_super =
-      subrow_infer_super ~sub:(Row_help.empty_row_vars sub) ~super super_row_vars env
+      subrow_infer_super ~sub:(Row_help.solve_all sub) ~super super_row_vars env
     in
     env, Prop.conj prop_sub prop_super)
 
