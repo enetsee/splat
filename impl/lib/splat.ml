@@ -130,34 +130,28 @@ end
 
 (* == Base types ============================================================ *)
 let rec subtype_base ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * Prop.t =
+  (* Order matters.  ⊥-sub / ⊤-super first; then a sub-union (conjunctive, always
+     exact); then RECORD any flex variable (a flex SUB against a union is a single
+     upper bound, NOT a split — splitting would be incomplete); then distribute a
+     super-union; only then the eager ground rejections (⊤-sub, ⊥-super). *)
   match sub, super with
-  (* -- Bottom -------------------------------------------------------------- *)
-  | Bottom, (Bottom | Top | Union _ | Prim _ | Shape _ | Flex _) -> env, Prop.valid
-  | (Top | Union _ | Prim _ | Shape _ | Flex _), Bottom ->
-    env, Prop.(invalid (is_subtype_base ~sub ~super))
-  (* -- Top ----------------------------------------------------------------- *)
-  | (Top | Union _ | Prim _ | Shape _ | Flex _), Top -> env, Prop.valid
-  | Top, (Union _ | Prim _ | Shape _ | Flex _) ->
-    env, Prop.(invalid (is_subtype_base ~sub ~super))
-  (* -- Flex ---------------------------------------------------------------- *)
-  | Flex _, (Prim _ | Shape _ | Flex _ | Union _) | (Prim _ | Shape _ | Union _), Flex _
-    -> env, Prop.(Atom (is_subtype_base ~sub ~super))
-  (* -- Union --------------------------------------------------------------- *)
-  | Union (sub1, sub2), (Prim _ | Shape _ | Union _) ->
+  | Bottom, _ -> env, Prop.valid
+  | _, Top -> env, Prop.valid
+  | Union (sub1, sub2), _ ->
     let env, prop = subtype_base ~sub:sub1 ~super env in
     if Prop.is_invalid prop then env, prop else subtype_base ~sub:sub2 ~super env
-  | (Prim _ | Shape _), Union (super1, super2) ->
+  | Flex _, _ | _, Flex _ -> env, Prop.(Atom (is_subtype_base ~sub ~super))
+  | _, Union (super1, super2) ->
     let env, prop1 = subtype_base ~sub ~super:super1 env in
     let env, prop2 = subtype_base ~sub ~super:super2 env in
-    let prop = Prop.disj prop1 prop2 in
-    env, prop
-  (* -- Prim ---------------------------------------------------------------- *)
+    env, Prop.disj prop1 prop2
+  | _, Bottom -> env, Prop.(invalid (is_subtype_base ~sub ~super))
+  | Top, _ -> env, Prop.(invalid (is_subtype_base ~sub ~super))
   | Prim p1, Prim p2 ->
     if Prim.equal p1 p2
     then env, Prop.valid
     else env, Prop.(invalid (is_subtype_base ~sub ~super))
   | Prim _, Shape _ | Shape _, Prim _ -> env, Prop.(invalid (is_subtype_base ~sub ~super))
-  (* -- Shape --------------------------------------------------------------- *)
   | Shape sub, Shape super -> subrow ~sub ~super env
 
 (* == Rows ================================================================== *)
@@ -450,9 +444,19 @@ and subrow_infer_sub_part_at
        field isn't masked and it doesn't occur in the row to the left at [Req]
        then this row variable MUST be at [Req]*)
     let is_req =
-      List.exists live ~f:(fun (_, super, fld_assignement) ->
+      List.exists live ~f:(fun (_, fd_super, fld_assignement) ->
         let fd_sub_pre = Row.proj sub_pre label fld_assignement in
-        Field_desc.is_req super && Field_desc.is_opt fd_sub_pre)
+        (* Force the row variable to [Req] if either:
+           - the field is [Req] in super and [Opt] (absent-supplying) in sub_pre, so
+             only the row variable can supply the requiredness; or
+           - sub_pre's TYPE does not fit super: then the row variable must be [Req] to
+             MASK the offending sub_pre (a [Req] field overwrites everything to its
+             left).  Without this, the [Opt] branch keeps sub_pre's type in the merged
+             union and the (satisfiable) field is over-rejected.
+           Mirrors the [must_req] disjunction of scratch [construct_upper]. *)
+        (Field_desc.is_req fd_super && Field_desc.is_opt fd_sub_pre)
+        || Prop.is_invalid
+             (snd (subtype_base ~sub:fd_sub_pre.base ~super:fd_super.base env)))
     in
     (* Since the row variable is live under some assignements we generate a 
        fresh type variable and accumulate constraints *)
@@ -738,4 +742,151 @@ and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
   if Field_req.lteq sub.req super.req
   then subtype_base ~sub:sub.base ~super:super.base env
   else env, Prop.(invalid (is_subfield label ~sub ~super))
+;;
+
+(* == Dispatch: record variable constraints + their transitive implications ===
+   [subtype_base]/[subrow] turn two types into a residual [Prop.t] over row/type
+   variables.  [dispatch] walks that proposition, records each variable constraint in
+   [env], and for every NEW bound generates the implied transitive proposition
+   (lower <: upper through the variable) which it dispatches in turn.  Generating
+   implications only for newly-recorded bounds is what makes the recursion stop.
+   This is constraint closure by propagation — it does NOT assign values to
+   variables. *)
+
+(* a bare row variable [|?ρ|] — the shape [subrow_infer_*] emits for a flex row var *)
+let as_row_var (r : Row.t) : Row_var.t option =
+  match r with
+  | Row.Row_splat { elems = [ Row.Splat_elem.Flex v ] } -> Some v
+  | _ -> None
+;;
+
+let rec dispatch (env : Env.t) (prop : Prop.t) : Env.t * Prop.t =
+  match prop with
+  | Prop.Conj props ->
+    List.fold_left props ~init:(env, Prop.valid) ~f:(fun (env, acc) p ->
+      if Prop.is_invalid acc
+      then env, acc
+      else (
+        let env, p = dispatch env p in
+        env, Prop.conj acc p))
+  | Prop.Disj { props; _ } ->
+    (* try each branch from the same [env]; the first that holds wins, otherwise the
+       last (invalid) result is returned — and an empty [props] is already invalid *)
+    let rec branches last = function
+      | [] -> last
+      | p :: rest ->
+        let env', res = dispatch env p in
+        if Prop.is_invalid res then branches (env', res) rest else env', res
+    in
+    branches (env, prop) props
+  | Prop.Atom a -> dispatch_atom env a
+
+and dispatch_atom (env : Env.t) (a : Prop.atom) : Env.t * Prop.t =
+  match a with
+  | Prop.Subtype_base { sub; super } ->
+    let env, r1 =
+      match sub with
+      | Base.Flex v -> record_ty_upper env v super
+      | _ -> env, Prop.valid
+    in
+    if Prop.is_invalid r1
+    then env, r1
+    else (
+      match super with
+      | Base.Flex v ->
+        let env, r2 = record_ty_lower env v sub in
+        env, Prop.conj r1 r2
+      | _ -> env, r1)
+  | Prop.Subrow { sub; super } ->
+    (match as_row_var sub, as_row_var super with
+     | Some v, _ -> record_row_upper env v super
+     | _, Some v -> record_row_lower env v sub
+     | None, None -> env, Prop.valid)
+  | Prop.Subfield _ -> env, Prop.valid
+
+(* record a new bound on a variable, then dispatch the implications it forms with the
+   variable's existing OPPOSITE bounds (lower <: upper) *)
+and record_ty_upper env v u =
+  let u = Base.canon u in
+  let ty_var, is_new = Env.Ty_var.add_upper v u env.ty_var in
+  let env = { env with ty_var } in
+  if not is_new
+  then env, Prop.valid
+  else
+    List.fold_left
+      (Env.Ty_var.lowers v env.ty_var)
+      ~init:(env, Prop.valid)
+      ~f:(fun (env, acc) l ->
+        if Prop.is_invalid acc
+        then env, acc
+        else (
+          let env, prop = subtype_base ~sub:l ~super:u env in
+          let env, p = dispatch env prop in
+          env, Prop.conj acc p))
+
+and record_ty_lower env v l =
+  let l = Base.canon l in
+  let ty_var, is_new = Env.Ty_var.add_lower v l env.ty_var in
+  let env = { env with ty_var } in
+  if not is_new
+  then env, Prop.valid
+  else
+    List.fold_left
+      (Env.Ty_var.uppers v env.ty_var)
+      ~init:(env, Prop.valid)
+      ~f:(fun (env, acc) u ->
+        if Prop.is_invalid acc
+        then env, acc
+        else (
+          let env, prop = subtype_base ~sub:l ~super:u env in
+          let env, p = dispatch env prop in
+          env, Prop.conj acc p))
+
+and record_row_upper env v u =
+  let u = Row.canon u in
+  let row_var, is_new = Env.Row_var.add_upper v u env.row_var in
+  let env = { env with row_var } in
+  if not is_new
+  then env, Prop.valid
+  else
+    List.fold_left
+      (Env.Row_var.lowers v env.row_var)
+      ~init:(env, Prop.valid)
+      ~f:(fun (env, acc) l ->
+        if Prop.is_invalid acc
+        then env, acc
+        else (
+          let env, prop = subrow ~sub:l ~super:u env in
+          let env, p = dispatch env prop in
+          env, Prop.conj acc p))
+
+and record_row_lower env v l =
+  let l = Row.canon l in
+  let row_var, is_new = Env.Row_var.add_lower v l env.row_var in
+  let env = { env with row_var } in
+  if not is_new
+  then env, Prop.valid
+  else
+    List.fold_left
+      (Env.Row_var.uppers v env.row_var)
+      ~init:(env, Prop.valid)
+      ~f:(fun (env, acc) u ->
+        if Prop.is_invalid acc
+        then env, acc
+        else (
+          let env, prop = subrow ~sub:l ~super:u env in
+          let env, p = dispatch env prop in
+          env, Prop.conj acc p))
+;;
+
+(* Top-level entry points: check a subtype / subrow query, recording and closing the
+   variable constraints it implies. *)
+let check ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * Prop.t =
+  let env, prop = subtype_base ~sub ~super env in
+  dispatch env prop
+;;
+
+let check_row ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
+  let env, prop = subrow ~sub ~super env in
+  dispatch env prop
 ;;

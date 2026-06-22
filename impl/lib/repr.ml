@@ -83,11 +83,15 @@ module Types = struct
     | Req, Req -> Req
   ;;
 
-  let union_base t1 t2 =
+  (* Left-associate fully: the result only ever has a union as a LEFT child (the final
+     arm builds [Union (t1, t2)] only when [t2] is not itself a union), so [canon_base]
+     is idempotent.  Recursing — rather than the one-level rotate [Union (Union (t1, t2),
+     t3)] — is what flattens a right-nested argument all the way down. *)
+  let rec union_base t1 t2 =
     match t1, t2 with
     | Top, _ | _, Top -> Top
     | Bottom, t | t, Bottom -> t
-    | t1, Union (t2, t3) -> Union (Union (t1, t2), t3)
+    | t1, Union (t2, t3) -> union_base (union_base t1 t2) t3
     | _ -> Union (t1, t2)
   ;;
 
@@ -337,8 +341,14 @@ module Base = struct
   let join t1 t2 = Types.union_base (Types.canon_base t1) (Types.canon_base t2)
 
   (* No intersection types: meet distributes structurally into shapes and bottoms out
-     at [Bottom] for disjoint types (see [Types.meet_base]).  Canon first. *)
-  let meet t1 t2 = Types.meet_base (Types.canon_base t1) (Types.canon_base t2)
+     at [Bottom] for disjoint types (see [Types.meet_base]).  Canon first; and canon the
+     RESULT too — meeting two shapes can yield an uninhabited [Shape] (a field meet hits
+     ⊥), which [meet_base] builds with the raw constructor rather than collapsing to
+     [Bottom].  Canonicalising the output keeps the contract "meet returns a canonical
+     type" so [is_bot]/equality stay correct. *)
+  let meet t1 t2 =
+    Types.canon_base (Types.meet_base (Types.canon_base t1) (Types.canon_base t2))
+  ;;
 
   (* -- Canonicalization / inhabitedness -- *)
   let canon t = Types.canon_base t
@@ -785,7 +795,10 @@ module Row = struct
   (* Canon first so any splat whose holes are resolved collapses to a simple row;
      a splat that survives (unresolved variable / rigid) has no single-row meet/join
      and raises (substitute the variable's current solution before combining). *)
-  let meet t1 t2 = Types.meet_row (Types.canon_row t1) (Types.canon_row t2)
+  let meet t1 t2 =
+    Types.canon_row (Types.meet_row (Types.canon_row t1) (Types.canon_row t2))
+  ;;
+
   let join t1 t2 = Types.join_row (Types.canon_row t1) (Types.canon_row t2)
 
   (* -- Ctors / dtors -- *)
