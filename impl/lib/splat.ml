@@ -4,27 +4,18 @@ open Repr
 (* == Row helpers =========================================================== *)
 
 module Row_help = struct
+  (* Substitute every OTHER row variable (and every type variable) by its current
+     solution recorded in [env], leaving [row_var] (the one being solved) untouched.
+     An unsolved row var reads as the empty row (the merge identity), so until [env]
+     is populated this matches the old empty substitution exactly. *)
   let solve_all_except (elems : Row.Splat_elem.t list) (row_var : Row_var.t) env =
-    List.map elems ~f:(function
-      | Row.Splat_elem.Flex v when not (Row_var.equal v row_var) ->
-        (* TODO: use the current solution *)
-        Row.Splat_elem.empty
-      | elem -> elem)
+    match Env.resolve_row ~except:row_var env (Row.splat elems) with
+    | Row.Row_splat { elems } -> elems
+    | Row.Row_simple s -> [ Row.Splat_elem.Simple s ]
   ;;
 
-  (* Send EVERY row variable in [row] to the empty row, making it concrete. *)
-  let solve_all (row : Row.t) : Row.t =
-    match row with
-    | Row.Row_simple _ -> row
-    | Row.Row_splat { elems } ->
-      Row.(
-        canon
-        @@ splat
-             (List.map elems ~f:(function
-                (* TODO: use the current solution *)
-                | Row.Splat_elem.Flex _ -> Row.Splat_elem.empty
-                | elem -> elem)))
-  ;;
+  (* Substitute EVERY row variable (and type variable) by its current solution. *)
+  let solve_all (row : Row.t) env : Row.t = Env.resolve_row env row
 
   (* The [field_bounds] a row parameter at [label] under [fld_assignments] *)
   let field_bounds
@@ -685,19 +676,18 @@ and subrow_infer_sub_super
   : Env.t * Prop.t
   =
   (* Both sides carry row variables.  We bound EVERY variable on each side by reusing
-     the one-sided solvers: send the OTHER side's variables to the empty row (making
-     it concrete), then solve this side against it.  This is sound but DECOUPLED — the
-     cross-side ?ρ_sub ↔ ?ρ_super coupling is dropped (recovering it is the pending
-     [solve_all_except] / [solve_all] upgrade: substitute each variable's current
-     bound rather than empty). *)
+     the one-sided solvers: resolve the OTHER side's variables to their current
+     solutions (an unsolved one becomes the empty row), making it concrete, then solve
+     this side against it.  This is sound but DECOUPLED — the cross-side
+     ?ρ_sub ↔ ?ρ_super coupling is dropped. *)
   let env, prop_sub =
-    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super) env
+    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super env) env
   in
   if Prop.is_invalid prop_sub
   then env, prop_sub
   else (
     let env, prop_super =
-      subrow_infer_super ~sub:(Row_help.solve_all sub) ~super super_row_vars env
+      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
     in
     env, Prop.conj prop_sub prop_super)
 
