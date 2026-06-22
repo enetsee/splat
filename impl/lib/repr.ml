@@ -66,7 +66,7 @@ module Types = struct
     | Req
     | Opt
 
-  (* -- Merge --------------------------------------------------------------- *)
+  (* -- Meet , join & merge ------------------------------------------------- *)
 
   (* Meet / greatest lower bound for field requiredness: this is aa 2-point 
      lattice with [Req] as bottom [Opt] as top.*)
@@ -76,12 +76,90 @@ module Types = struct
     | Opt, Opt -> Opt
   ;;
 
+  (* Join (least upper bound) for field requiredness: [Opt] unless both [Req]. *)
+  let join_field_req req1 req2 =
+    match req1, req2 with
+    | Opt, _ | _, Opt -> Opt
+    | Req, Req -> Req
+  ;;
+
   let union_base t1 t2 =
     match t1, t2 with
     | Top, _ | _, Top -> Top
     | Bottom, t | t, Bottom -> t
     | t1, Union (t2, t3) -> Union (Union (t1, t2), t3)
     | _ -> Union (t1, t2)
+  ;;
+
+  let rec meet_base t1 t2 =
+    match t1, t2 with
+    | Bottom, _ | _, Bottom -> Bottom
+    | Top, t | t, Top -> t
+    | Shape r1, Shape r2 -> Shape (meet_row r1 r2)
+    | Union (a, b), t | t, Union (a, b) ->
+      (* distributive lattice: (a ∪ b) ⊓ t = (a ⊓ t) ∪ (b ⊓ t) *)
+      union_base (meet_base a t) (meet_base b t)
+    | Prim p1, Prim p2 -> if Prim.equal p1 p2 then t1 else Bottom
+    | Flex _, _ | _, Flex _ ->
+      (* meet with an unsolved type variable is an unrepresentable intersection;
+         solve it (in dependency order) before meeting *)
+      failwith "meet_base: unsolved type variable"
+    | _ -> Bottom (* disjoint: a Prim and a Shape share no values *)
+
+  and meet_field_desc fd1 fd2 =
+    let req = meet_field_req fd1.req fd2.req
+    and base = meet_base fd1.base fd2.base in
+    { req; base }
+
+  (* MEET of rows.  A splat still carrying a row variable or rigid denotes a FAMILY
+     of rows, which has no single-row meet; substitute solved variables / canonicalize
+     first so only simple rows (points in labels → field) reach here. *)
+  and meet_row r1 r2 =
+    match r1, r2 with
+    | Row_simple s1, Row_simple s2 -> Row_simple (meet_row_simple s1 s2)
+    | Row_splat _, _ | _, Row_splat _ ->
+      failwith "meet_row: splat row — substitute row variables / canonicalize first"
+
+  and meet_row_simple (r1 : row_simple) (r2 : row_simple) =
+    let known =
+      Label.Map.merge
+        (fun _lbl fd_sub_opt fd_sup_opt ->
+           let fd_sub = Option.value fd_sub_opt ~default:r1.unknown
+           and fd_super = Option.value fd_sup_opt ~default:r2.unknown in
+           Some (meet_field_desc fd_sub fd_super))
+        r1.known
+        r2.known
+    and unknown = meet_field_desc r1.unknown r2.unknown in
+    { known; unknown }
+  ;;
+
+  (* JOIN (lub).  For base types the lub is just [union_base] — union types are
+     first-class, so join never needs to distribute into shapes.  For rows it is the
+     pointwise field join, and (like meet) only total on simple rows. *)
+  let join_field_desc fd1 fd2 =
+    let req = join_field_req fd1.req fd2.req
+    and base = union_base fd1.base fd2.base in
+    { req; base }
+  ;;
+
+  let join_row_simple (r1 : row_simple) (r2 : row_simple) =
+    let known =
+      Label.Map.merge
+        (fun _lbl fd1_opt fd2_opt ->
+           let fd1 = Option.value fd1_opt ~default:r1.unknown
+           and fd2 = Option.value fd2_opt ~default:r2.unknown in
+           Some (join_field_desc fd1 fd2))
+        r1.known
+        r2.known
+    and unknown = join_field_desc r1.unknown r2.unknown in
+    { known; unknown }
+  ;;
+
+  let join_row r1 r2 =
+    match r1, r2 with
+    | Row_simple s1, Row_simple s2 -> Row_simple (join_row_simple s1 s2)
+    | Row_splat _, _ | _, Row_splat _ ->
+      failwith "join_row: splat row — substitute row variables / canonicalize first"
   ;;
 
   let merge_field_desc ~left ~right =
@@ -256,6 +334,11 @@ module Base = struct
   (* -- Distinguished elements -- *)
   let top = Top
   let bot = Bottom
+  let join t1 t2 = Types.union_base (Types.canon_base t1) (Types.canon_base t2)
+
+  (* No intersection types: meet distributes structurally into shapes and bottoms out
+     at [Bottom] for disjoint types (see [Types.meet_base]).  Canon first. *)
+  let meet t1 t2 = Types.meet_base (Types.canon_base t1) (Types.canon_base t2)
 
   (* -- Canonicalization / inhabitedness -- *)
   let canon t = Types.canon_base t
@@ -295,6 +378,7 @@ module Field_req = struct
   ;;
 
   let meet t1 t2 = Types.meet_field_req t1 t2
+  let join t1 t2 = Types.join_field_req t1 t2
 
   (* -- Pretty printing -- *)
   let pp ppf t = Types.pp_field_req ppf t
@@ -311,6 +395,18 @@ module Field_desc = struct
   (* -- Distinguished elements -- *)
   let top = { req = Field_req.top; base = Base.top }
   let bot = { req = Field_req.bot; base = Base.bot }
+
+  let meet { req = r1; base = b1 } { req = r2; base = b2 } =
+    let req = Field_req.meet r1 r2
+    and base = Base.meet b1 b2 in
+    { req; base }
+  ;;
+
+  let join { req = r1; base = b1 } { req = r2; base = b2 } =
+    let req = Field_req.join r1 r2
+    and base = Base.join b1 b2 in
+    { req; base }
+  ;;
 
   (* -- Canonicalization / inhabiteness -- *)
 
@@ -683,6 +779,14 @@ module Row = struct
 
   let canon t = Types.canon_row t
   let is_bot t = Types.is_bot_row t
+
+  (* -- Meet / join -- *)
+
+  (* Canon first so any splat whose holes are resolved collapses to a simple row;
+     a splat that survives (unresolved variable / rigid) has no single-row meet/join
+     and raises (substitute the variable's current solution before combining). *)
+  let meet t1 t2 = Types.meet_row (Types.canon_row t1) (Types.canon_row t2)
+  let join t1 t2 = Types.join_row (Types.canon_row t1) (Types.canon_row t2)
 
   (* -- Ctors / dtors -- *)
 
