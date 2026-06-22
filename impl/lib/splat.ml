@@ -4,6 +4,28 @@ open Repr
 (* == Row helpers =========================================================== *)
 
 module Row_help = struct
+  let solve_except (elems : Row.Splat_elem.t list) (row_var : Row_var.t) env =
+    List.map elems ~f:(function
+      | Row.Splat_elem.Flex v when not (Row_var.equal v row_var) ->
+        (* TODO: use the current solution *)
+        Row.Splat_elem.empty
+      | elem -> elem)
+  ;;
+
+  (* Send EVERY row variable in [row] to the empty row, making it concrete. *)
+  let empty_row_vars (row : Row.t) : Row.t =
+    match row with
+    | Row.Row_simple _ -> row
+    | Row.Row_splat { elems } ->
+      Row.(
+        canon
+        @@ splat
+             (List.map elems ~f:(function
+                (* TODO: use the current solution *)
+                | Row.Splat_elem.Flex _ -> Row.Splat_elem.empty
+                | elem -> elem)))
+  ;;
+
   (* The [field_bounds] a row parameter at [label] under [fld_assignments] *)
   let field_bounds
         (row_param : Row_param.t)
@@ -323,40 +345,160 @@ and subrow_infer_sub
   : Env.t * Prop.t
   =
   let rec loop row_vars acc env =
-    match sub_row_vars with
-    | [] -> env, Prop.conjs acc 
-    | row_var::row_vars -> (
-      match Row.partition_at_var sub row_var with
-      | None -> 
-        (* This shouldn't happen *)
-        loop row_vars acc env
-      | Some part -> 
-        let env, prop = subrow_infer_sub_part row_var part super env in
-        if Prop.is_invalid prop then (env , prop)
-        else loop row_vars (prop::acc) env
-    )
-      in
-      loop sub_row_vars [] env
+    match row_vars with
+    | [] -> env, Prop.conjs acc
+    | row_var :: row_vars ->
+      (match Row.partition_at_var sub row_var with
+       | None ->
+         (* shouldn't happen: [row_var] came from [sub] *)
+         loop row_vars acc env
+       | Some (pre, post) ->
+         let pre = Row_help.solve_except pre row_var env in
+         let post = Row_help.solve_except post row_var env in
+         let sub_pre = Row.(canon @@ splat pre)
+         and sub_post = Row.(canon @@ splat post) in
+         let env, prop =
+           subrow_infer_sub_part row_var ~sub_pre ~sub_post ~sub ~super env
+         in
+         if Prop.is_invalid prop then env, prop else loop row_vars (prop :: acc) env)
+  in
+  loop sub_row_vars [] env
 
-(** 
-  Row var on the sub side only — |pre, ?ρ, post| <: S
-  Produce an upper bound on ?ρ (the biggest row it can be — contravariant). 
-  This case is principal (unique greatest), so one bound suffices, no field variable.
-
-  - Work per label, enumerating the rigid-bound corners.
-  - post sits to ?ρ's right: if post requires the field there (Req), 
-    it overwrites ?ρ → ?ρ is free at that label; emit a ground check 
-    post <: S and stop.
-  - Otherwise ?ρ contributes. Its requiredness is Opt by default (the biggest), 
-    forced to Req only when S requires the field and pre doesn't already supply it.
-  - Its type is capped by S: emit ?ρ.ty <: S.ty (a fresh ?t via ATyUpper), plus 
-    ground checks that pre.ty and post.ty are also <: S.ty (they're in the merge too).
-  - Emit one atom: ARowUpper(?ρ, { per-label fresh-?t fields }).
-*)
-and subrow_infer_sub_part row_var (sub_pre, sub_post) (super : Row.t) (env : Env.t)
+and subrow_infer_sub_part
+      row_var
+      ~(sub_pre : Row.t)
+      ~(sub_post : Row.t)
+      ~(sub : Row.t)
+      ~(super : Row.t)
+      (env : Env.t)
   : Env.t * Prop.t
   =
-  failwith ""
+  let labels =
+    None
+    :: (List.map ~f:Option.some
+        @@ Label.Set.elements
+        @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
+  in
+  let env, known, unknown, props =
+    List.fold_left
+      labels
+      ~init:(env, Label.Map.empty, Field_desc.top, [])
+      ~f:(fun (env, known, unknown, props) label ->
+        let env, field, prop =
+          subrow_infer_sub_part_at label ~sub_pre ~sub_post ~sub ~super env
+        in
+        let known, unknown =
+          match label with
+          | Some lbl -> Label.Map.add lbl field known, unknown
+          | None -> known, field
+        in
+        env, known, unknown, prop :: props)
+  in
+  (* The single residual constraint: ?ρ <: { the per-label fields }. *)
+  let bound = Row.Row_simple { known; unknown } in
+  let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
+  env, Prop.conjs (Prop.(Atom (is_subrow ~sub:row_var_row ~super:bound)) :: props)
+
+(** [subrow_infer_sub_part] at a single [label]: 
+    - If  [sub_post] requires the field at every assignment it overwrites any
+      row  variable, which is then free here so we give an upper bound of
+      the the top-field descriptor and just check the [sub_post <: super] under
+      each assignment
+
+    - Otherwise the row variables contributes to the labels field descriptor; 
+      its requiredness is [Opt] unless it occurs as [Req] in the super-row
+      and there is no [Req] in [sub_pre]. In this case we construct the 
+      resulting union and check against super *)
+and subrow_infer_sub_part_at
+      label
+      ~(sub_pre : Row.t)
+      ~(sub_post : Row.t)
+      ~(sub : Row.t)
+      ~(super : Row.t)
+      (env : Env.t)
+  : Env.t * Field_desc.t * Prop.t
+  =
+  (* 'live' row parameters at this label in topological order *)
+  let row_params_topo =
+    let live =
+      Row_param.Set.of_list
+        (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
+    in
+    Env.Row_param.topo env.row_param (Env.Row_param.closure env.row_param live)
+  in
+  (* We need all assignments during inference *)
+  let assignments = Row_help.corner_assignments row_params_topo label env in
+  (* per assignment: 
+     - is the row variable masked by a [Req] in the row to  its right, [sub_post]?
+     - the field descriptor in the super-row
+     - the field assignment *)
+  let info =
+    List.map assignments ~f:(fun fld_assignment ->
+      let fd_post = Row.proj sub_post label fld_assignment
+      and fd_super = Row.proj super label fld_assignment in
+      Field_desc.is_req fd_post, fd_super, fld_assignment)
+  in
+  (* Those assignments where the row variable is not masked *)
+  let live = List.filter info ~f:(fun (masked, _, _) -> not masked) in
+  match live with
+  | [] ->
+    (* the row variable is overwritten by post everywhere so the upper bound
+       is top *)
+    let env, props =
+      List.fold_left
+        info
+        ~init:(env, [])
+        ~f:(fun (env, props) (_, super, fld_assignment) ->
+          let sub = Row.proj sub_post label fld_assignment in
+          let env, prop = subfield label ~sub ~super env in
+          env, prop :: props)
+    in
+    env, Field_desc.top, Prop.conjs props
+  | _ ->
+    (* If the field occurs with requiredness [Req] in the super-row, the 
+       field isn't masked and it doesn't occur in the row to the left at [Req]
+       then this row variable MUST be at [Req]*)
+    let is_req =
+      List.exists live ~f:(fun (_, super, fld_assignement) ->
+        let fd_sub_pre = Row.proj sub_pre label fld_assignement in
+        Field_desc.is_req super && Field_desc.is_opt fd_sub_pre)
+    in
+    (* Since the row variable is live under some assignements we generate a 
+       fresh type variable and accumulate constraints *)
+    let ty_var, env = Env.fresh_ty_var env in
+    let base_sub = Base.flex ty_var in
+    let env, props =
+      List.fold_left
+        info
+        ~init:(env, [])
+        ~f:(fun (env, props) (is_masked, super, fld_assignement) ->
+          if is_masked
+          then (
+            let sub = Row.proj sub_post label fld_assignement in
+            let env, prop = subfield label ~sub ~super env in
+            env, prop :: props)
+          else (
+            (* The merged sub field's type at this assignment is the union of its
+             contributors — ?t and sub_post, plus sub_pre UNLESS ?ρ is [Req] 
+             (then it masks sub_pre). *)
+            let sub_base =
+              let fld_post = Row.proj sub_post label fld_assignement in
+              let ty = Base.union base_sub fld_post.base in
+              if is_req
+              then ty
+              else (
+                let fld_pre = Row.proj sub_pre label fld_assignement in
+                Base.union fld_pre.base ty)
+            in
+            let env, prop = subtype_base ~sub:sub_base ~super:super.base env in
+            env, prop :: props))
+    in
+    let field =
+      if is_req
+      then Field_desc.req (Base.flex ty_var)
+      else Field_desc.opt (Base.flex ty_var)
+    in
+    env, field, Prop.conjs props
 
 (* -- Row variables in super-row only --------------------------------------- *)
 and subrow_infer_super
@@ -366,7 +508,172 @@ and subrow_infer_super
       (env : Env.t)
   : Env.t * Prop.t
   =
-  env, Prop.(invalid (is_subrow ~sub ~super))
+  let rec loop row_vars acc env =
+    match row_vars with
+    | [] -> env, Prop.conjs acc
+    | row_var :: row_vars ->
+      (match Row.partition_at_var super row_var with
+       | None ->
+         (* shouldn't happen: [row_var] came from [super] *)
+         loop row_vars acc env
+       | Some (pre, post) ->
+         let pre = Row_help.solve_except pre row_var env in
+         let post = Row_help.solve_except post row_var env in
+         let super_pre = Row.(canon @@ splat pre)
+         and super_post = Row.(canon @@ splat post) in
+         let env, prop =
+           subrow_infer_super_part row_var ~super_pre ~super_post ~super ~sub env
+         in
+         if Prop.is_invalid prop then env, prop else loop row_vars (prop :: acc) env)
+  in
+  loop super_row_vars [] env
+
+and subrow_infer_super_part
+      row_var
+      ~(super_pre : Row.t)
+      ~(super_post : Row.t)
+      ~(super : Row.t)
+      ~(sub : Row.t)
+      (env : Env.t)
+  : Env.t * Prop.t
+  =
+  let labels =
+    None
+    :: (List.map ~f:Option.some
+        @@ Label.Set.elements
+        @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
+  in
+  let env, known, unknown, props =
+    List.fold_left
+      labels
+      ~init:(env, Label.Map.empty, Field_desc.bot, [])
+      ~f:(fun (env, known, unknown, props) label ->
+        let env, field, prop =
+          subrow_infer_super_part_at label ~super_pre ~super_post ~super ~sub env
+        in
+        let known, unknown =
+          match label with
+          | Some lbl -> Label.Map.add lbl field known, unknown
+          | None -> known, field
+        in
+        env, known, unknown, prop :: props)
+  in
+  (* The single residual constraint: { the per-label fields } <: ?ρ. *)
+  let bound = Row.Row_simple { known; unknown } in
+  let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
+  env, Prop.conjs (Prop.(Atom (is_subrow ~sub:bound ~super:row_var_row)) :: props)
+
+(** [subrow_infer_super_part] at a single [label]
+
+    - If super_post requires the field at every assigment it overwrites the 
+      row variable, which is then free here — its field is the empty field and 
+      we emit only [sub <: super_post].
+
+    - Otherwise the row variable contributes: its requiredness mirrors the sub
+      row:
+      — [Opt] if some live sub row is [Opt] (the merge must then stay [Opt]), 
+      - else [Req] (the bottom requiredness).  
+      
+      Its type is a fresh ty var and we assert sub.ty <: the merged union 
+      (the fresh var and post, plus pre unless the row var is Req).  
+      
+      A sub field that is [Opt] while super pre is [Req] is unsatisfiable since 
+      the merge is forced [Req] and [Opt] </:_req [Req]. *)
+and subrow_infer_super_part_at
+      label
+      ~(sub : Row.t)
+      ~(super_pre : Row.t)
+      ~(super_post : Row.t)
+      ~(super : Row.t)
+      (env : Env.t)
+  : Env.t * Field_desc.t * Prop.t
+  =
+  (* 'live' row parameters at this label in topological order *)
+  let row_params_topo =
+    let live =
+      Row_param.Set.of_list
+        (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
+    in
+    Env.Row_param.topo env.row_param (Env.Row_param.closure env.row_param live)
+  in
+  (* We need all assignments during inference *)
+  let assignments = Row_help.corner_assignments row_params_topo label env in
+  (* per assignment:
+     - is the row variable masked by a [Req] in the row to its right, [super_post]?
+     - the field descriptor in the sub-row (the counterpart [cf])
+     - the field assignment *)
+  let info =
+    List.map assignments ~f:(fun fld_assignment ->
+      let fd_post = Row.proj super_post label fld_assignment
+      and fd_sub = Row.proj sub label fld_assignment in
+      Field_desc.is_req fd_post, fd_sub, fld_assignment)
+  in
+  (* Those assignments where the row variable is not masked *)
+  let live = List.filter info ~f:(fun (masked, _, _) -> not masked) in
+  match live with
+  | [] ->
+    (* the row variable is overwritten by post everywhere so the lower bound is the
+       empty field; emit the ground checks cf <: post. *)
+    let env, props =
+      List.fold_left info ~init:(env, []) ~f:(fun (env, props) (_, sub, fld_assignment) ->
+        let env, prop =
+          subfield label ~sub ~super:(Row.proj super_post label fld_assignment) env
+        in
+        env, prop :: props)
+    in
+    env, Field_desc.bot, Prop.conjs props
+  | _ ->
+    (* If fd_sub occurs with requiredness [Opt] at some live assignment, the 
+       merge must stay [Opt], so this row variable is [Opt]; otherwise it is 
+       [Req] (requiredness botto). *)
+    let is_opt = List.exists live ~f:(fun (_, fd_sub, _) -> Field_desc.is_opt fd_sub) in
+    (* Since the row variable is live under some assignements we generate a fresh
+       type variable and accumulate constraints *)
+    let ty_var, env = Env.fresh_ty_var env in
+    let base_super = Base.flex ty_var in
+    let env, props =
+      List.fold_left
+        info
+        ~init:(env, [])
+        ~f:(fun (env, props) (is_masked, fd_sub, fld_assignment) ->
+          if is_masked
+          then (
+            let env, prop =
+              subfield
+                label
+                ~sub:fd_sub
+                ~super:(Row.proj super_post label fld_assignment)
+                env
+            in
+            env, prop :: props)
+          else if
+            Field_desc.is_opt fd_sub
+            && Field_desc.is_req (Row.proj super_pre label fld_assignment)
+          then
+            (* Opt </:_req Req *)
+            env, Prop.(invalid (is_subrow ~sub ~super)) :: props
+          else (
+            (* fd_sub.ty must be a subtyped of the merged super field's type: the 
+             union of its contributors — ?t and super_post, plus super_pre 
+             UNLESS ?ρ is [Req] (then it masks super_pre). *)
+            let super_base =
+              let fld_post = Row.proj super_post label fld_assignment in
+              let ty = Base.union base_super fld_post.base in
+              if is_opt
+              then (
+                let fld_pre = Row.proj super_pre label fld_assignment in
+                Base.union fld_pre.base ty)
+              else ty
+            in
+            let env, prop = subtype_base ~sub:fd_sub.base ~super:super_base env in
+            env, prop :: props))
+    in
+    let field =
+      if is_opt
+      then Field_desc.opt (Base.flex ty_var)
+      else Field_desc.req (Base.flex ty_var)
+    in
+    env, field, Prop.conjs props
 
 (* -- Row variables in both sub- and super-row ------------------------------ *)
 and subrow_infer_sub_super
@@ -377,7 +684,22 @@ and subrow_infer_sub_super
       (env : Env.t)
   : Env.t * Prop.t
   =
-  env, Prop.(invalid (is_subrow ~sub ~super))
+  (* Both sides carry row variables.  We bound EVERY variable on each side by reusing
+     the one-sided solvers: send the OTHER side's variables to the empty row (making
+     it concrete), then solve this side against it.  This is sound but DECOUPLED — the
+     cross-side ?ρ_sub ↔ ?ρ_super coupling is dropped (recovering it is the pending
+     [solve_except] / [empty_row_vars] upgrade: substitute each variable's current
+     bound rather than empty). *)
+  let env, prop_sub =
+    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.empty_row_vars super) env
+  in
+  if Prop.is_invalid prop_sub
+  then env, prop_sub
+  else (
+    let env, prop_super =
+      subrow_infer_super ~sub:(Row_help.empty_row_vars sub) ~super super_row_vars env
+    in
+    env, Prop.conj prop_sub prop_super)
 
 (* == Simple rows =========================================================== *)
 
@@ -420,108 +742,10 @@ and subrow_simple_help
 and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
   : Env.t * Prop.t
   =
+  (* Requiredness is a 2-point chain Req < Opt; a sub field must be at least as
+     required as the super field, i.e. sub.req <= super.req.  If that holds, the
+     field is a subfield exactly when its type is a subtype. *)
   if Field_req.lteq sub.req super.req
-  then env, Prop.(invalid (is_subfield label ~sub ~super))
-  else subtype_base ~sub:sub.base ~super:super.base env
+  then subtype_base ~sub:sub.base ~super:super.base env
+  else env, Prop.(invalid (is_subfield label ~sub ~super))
 ;;
-
-(* The two branches. Take one super constraint where the sub needs a field and a neighbour already supplies it:
-
-{a: req Nat}  <:  | {a: req Nat},  ?ρ,  {} |
-   (sub needs a:Nat)   (pre supplies a:Nat)
-
-?ρ has two different minimal ways to make this hold:
-- req branch: ?ρ.a = req Nat — ?ρ supplies a:Nat itself (it masks pre and re-provides Nat).
-- opt branch: ?ρ.a = opt Bot — ?ρ contributes nothing; pre's req Nat already does the job.
-
-Both satisfy it, and neither is below the other (req Nat vs opt Bot are incomparable). So the lower bound for this one constraint genuinely has two answers.
-
-"Commit per-obligation" means: when we process this constraint by itself, we pick one branch — we chose req — write down req Nat as the bound, and forget opt Bot ever existed.
-
-Why that loses. Now suppose the same ?ρ shows up in a second constraint:
-
-{a: opt Bot}  <:  | {a: opt Bot},  ?ρ,  {} |
-
-Here the sub only optionally has a, so the merged super must stay Opt (because opt ⋪ req). That forces ?ρ.a to be opt — req is not allowed here. Its bound is opt Bot.
-
-Solving a covariant ?ρ = join its lower bounds. With the committed bounds:
-
-req Nat   ⊔   opt Bot   =   opt Nat        ← we infer ?ρ.a = opt Nat
-
-But the true smallest ?ρ.a that satisfies both is opt Bot:
-- constraint 1: opt Bot works (lean on pre's req Nat),
-- constraint 2: opt Bot works trivially.
-
-opt Bot < opt Nat, so we overshot — we carried the Nat from constraint 1's req branch into the join, even though constraint 2 forced us into the opt world where constraint 1's opt branch (opt Bot, leaning on pre) was the right one all along. We'd already thrown that branch away.
-
-"Keep both branches" means: record constraint 1's bound as the disjunction (req Nat) OR (opt Bot), and don't decide which until all constraints are in. Then when constraint 2 forces opt, you pick constraint 1's opt Bot branch, and the join is:
-
-opt Bot   ⊔   opt Bot   =   opt Bot        ← the true minimum
-
-Why it matters. opt Nat is more specific than opt Bot (it claims the field is Nat). If ?ρ later flows somewhere that needs the smaller opt Bot, the over-specific opt Nat would wrongly fail to match — a program that should typecheck gets rejected. That's the completeness gap: still sound (opt Nat is a real solution), just not the most general one.
-
-So "commit" trades principality for simplicity (one bound per constraint, plain joins); "keep both branches" preserves principality at the cost of carrying disjunctions through the solver until the polarity/other constraints resolve which branch survives. *)
-
-(* Why don't we just record both lower bounds then?
-
-You can — and it works. Keep constraint 1's bound as the disjunction (req Nat <: ?ρ) ∨ (opt Bot <: ?ρ); when constraint 2 forces opt, you pick the opt Bot branch and get the minimal answer. So recording both is the principled fix. The reason it isn't free comes in three steps.
-
-1. The two branches can't be fused into a single bound. You might hope to replace "≥ req Nat OR ≥ opt Bot" with one lower bound L. But there isn't one. The set of ?ρ satisfying either is
-
-{ opt-anything }  ∪  { req X : Nat ⊆ X }
-
-and that's genuinely not "everything ≥ some single row." The only natural candidate — the meet of req Nat and opt Bot, which is req Bot — is too weak: req Bot itself satisfies neither constraint, so req Bot <: ?ρ would wrongly admit it. So "both" has to stay a literal disjunction, not a merged bound.
-
-2. A disjunction is cheap for one variable, but it doesn't stay isolated. For ?ρ alone it's actually small: the branch is really just one bit per label — can ?ρ still be req here? — which stays yes until some constraint with an Opt sub-field forces opt. So you track, per label, "req still allowed?" plus the two type-joins, and pick at the end. Linear, fine. The trouble starts when ?ρ flows into another constraint: that constraint now sees a disjunctive ?ρ, so it splits too. If three or four variables each carry a 2-way disjunction and they interact, the solver is suddenly working through a cross-product of cases. Simple bounds compose by a single join; disjunctive bounds compose by case-splitting, and that's where it can blow up.
-
-3. The usual escape doesn't apply cleanly here. Systems like MLsub dodge all this by enriching the type algebra — adding union/intersection types — so that "either of two things" becomes one expressible type and the disjunction collapses back into a single bound. But here the two branches differ in requiredness (req vs opt), and there's no "union of requirednesses" to write req Nat OR opt Bot as one field. So you'd have to invent that machinery (e.g. a requiredness variable) to make the branches fuse — otherwise the disjunction is irreducible.
-
-So the real menu is:
-
-- commit per obligation → simple (one bound, plain joins), sound, ~4% less principal;
-- record both → fully principal, but you carry disjunctions that propagate and can case-split across variables;
-- enrich the algebra so the branches fuse into one bound → principal and no disjunctions, but needs new constructs (and requiredness is the awkward axis to add a union for). *)
-
-(* 1) Row var on the sub side only — |pre, ?ρ, post| <: S
-
-Produce an upper bound on ?ρ (the biggest row it can be — contravariant). This case is principal (unique greatest), so one bound suffices, no choices.
-
-- Work per label, enumerating the rigid-bound corners.
-- post sits to ?ρ's right: if post requires the field there (Req), it overwrites ?ρ → ?ρ is free at that label; emit a ground check post <: S and stop.
-- Otherwise ?ρ contributes. Its requiredness is Opt by default (the biggest), forced to Req only when S requires the field and pre doesn't already supply it.
-- Its type is capped by S: emit ?ρ.ty <: S.ty (a fresh ?t via ATyUpper), plus ground checks that pre.ty and post.ty are also <: S.ty (they're in the merge too).
-- Emit one atom: ARowUpper(?ρ, { per-label fresh-?t fields }).
-
-2) Row var on the super side only — D <: |pre, ?ρ, post|
-
-Produce a lower bound on ?ρ (the smallest — covariant). Committed single branch; sound, requiredness folds correctly across multiple bounds by joining, ~4% type over-demand in mixed cases (the principal fix is the punted keep-both).
-
-- Per label, per corner.
-- post Req overwrites ?ρ → free; emit ground check D <: post.
-- Otherwise ?ρ contributes. Requiredness mirrors D: Req where D is Req, Opt where D is Opt. (Infeasible — GFalse — if D is Opt but pre is Req, since that forces the merge Req and Opt ⋪ Req.)
-- Type: dispatch the obligation D.ty <: (merged type) to subtype as D.ty <: (pre.ty if ?ρ is Opt) ∪ ?t ∪ post.ty. subtype decomposes it and pins ?t's lower bound to exactly the part of D.ty the neighbours don't already cover.
-- Emit one atom: ARowLower(?ρ, { per-label fresh-?t fields }). 
-
-Case 3 — row var on both sides: |pre1, ?ρ1, post1| <: |pre2, ?ρ2, post2|
-
-The whole idea: it's not a special construction — it's case 1 (upper-bound ?ρ1) and case 2 (lower-bound ?ρ2) run together, per label, where each var's counterpart is the other side's merge (which still contains the other var, now as a fresh type variable). The coupling that the old row-level decomposition threw away is recovered as ordinary ?t1/?t2 type constraints.
-
-Setup
-- Reduce each side to its rightmost flex; split pre1/post1 around ?ρ1 and pre2/post2 around ?ρ2.
-- Work per label l, per rigid corner.
-
-Per label l:
-1. Fresh type var for each side's field: ?ρ1.l = F1(?t1), ?ρ2.l = F2(?t2) (the per-label pieces of ?ρ1's upper bound and ?ρ2's lower bound).
-2. Requiredness F1, F2 (the one coupled bit):
-  - F1 (?ρ1, upper) = Opt unless forced Req — forced when the RHS merge requires the field and the LHS neighbours don't supply it (needed for soundness: an Opt ?ρ1 there would let the merge be Opt and fail a Req super demand).
-  - F2 (?ρ2, lower) = mirror the LHS requiredness.
-  - These depend on each other, but it resolves without iteration: with pre1/post1/pre2/post2 concrete, F1 = ¬(pre1 Req) ∧ (post1 Req ∨ pre2 Req ∨ post2 Req), then F2 = (pre1 Req ∨ F1 ∨ post1 Req). (It's the least fixpoint of two monotone one-bit equations.)
-3. Form the two merged fields symbolically (concrete requiredness, flex type): LHS = merge(pre1.l, F1?t1, post1.l), RHS = merge(pre2.l, F2?t2, post2.l).
-4. Dispatch subfield(LHS, RHS) to the engine's existing subfield/subtype. It splits into the ground requiredness check + the type subtyping (… ∪ ?t1) <: (… ∪ ?t2), which couples ?t1 and ?t2 through the ordinary type atoms (e.g. ATyUpper(?t1, … ?t2 …)).
-5. Masking: a Req in post1 overwrites ?ρ1 (free there, ground check … <: RHS); a Req in post2 overwrites ?ρ2 (free there, top).
-
-Emit: ARowUpper(?ρ1, {l: F1?t1}) + ARowLower(?ρ2, {l: F2?t2}) + the per-label coupling goals from step 4.
-
-
-
-*)

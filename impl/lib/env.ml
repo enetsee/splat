@@ -84,4 +84,8 @@ type t =
   { row_param : Row_param.t
   ; row_var : Row_var.t
   ; ty_var : Ty_var.t
+  ; next_ty_var : int (* counter for minting fresh type variables *)
   }
+
+(* Mint a fresh type variable, advancing the counter. *)
+let fresh_ty_var (t : t) = t.next_ty_var, { t with next_ty_var = t.next_ty_var + 1 }
