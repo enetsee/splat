@@ -86,7 +86,18 @@ module Types = struct
   (* Left-associate fully: the result only ever has a union as a LEFT child (the final
      arm builds [Union (t1, t2)] only when [t2] is not itself a union), so [canon_base]
      is idempotent.  Recursing — rather than the one-level rotate [Union (Union (t1, t2),
-     t3)] — is what flattens a right-nested argument all the way down. *)
+     t3)] — is what flattens a right-nested argument all the way down.
+
+     We do NOT distribute a union of two shapes into a single shape.  Collapsing
+     [Shape r1 | Shape r2] to [Shape (r1 ⊔ r2)] (the pointwise field join) would
+     close a completeness gap — e.g. [{x: Bool|Nat}] is then recognised as a
+     supertype of [{x: Bool} | {x: Nat}] — but it is only DENOTATION-PRESERVING,
+     and hence sound, when the two rows differ in at most one field.  Once they
+     differ in two or more fields the join over-approximates via a cross term:
+       {x: Bool, y: Bool} | {x: Nat, y: Nat}  ≠  {x: Bool|Nat, y: Bool|Nat}
+     the RHS wrongly admits {x: Bool, y: Nat}, which is in neither operand.  So an
+     unconditional distribution would trade incompleteness for UNsoundness; a
+     guarded one (only when <= 1 field differs) would be sound but is left for later. *)
   let rec union_base t1 t2 =
     match t1, t2 with
     | Top, _ | _, Top -> Top
