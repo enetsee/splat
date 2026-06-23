@@ -881,6 +881,15 @@ module Row = struct
     | Row_splat splat -> Splat.row_var_set splat
   ;;
 
+  (* A bare row variable [|?ρ|] — the shape [subrow_infer_*] emits for a flex row var 
+     TODO: should this be another ctor?
+  *)
+  let as_row_var (t : t) : Row_var.t option =
+    match t with
+    | Row_splat { elems = [ Splat_elem.Flex v ] } -> Some v
+    | _ -> None
+  ;;
+
   let live_row_params_at t lbl =
     match t with
     | Row_simple _ -> []

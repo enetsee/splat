@@ -1,7 +1,7 @@
 open StdLabels
 open Repr
 
-module Row_param = struct
+module Row_param_env = struct
   type bounds =
     { upper : Row.t
     ; lower : Row.t
@@ -56,7 +56,7 @@ module Row_param = struct
   ;;
 end
 
-module Row_var = struct
+module Row_var_env = struct
   type bounds =
     { upper : Row.t list
     ; lower : Row.t list
@@ -65,34 +65,32 @@ module Row_var = struct
   type t = bounds Row_var.Map.t
 
   let empty = Row_var.Map.empty
-  let find t row_param = Row_var.Map.find t row_param
-  let find_opt key t = Row_var.Map.find_opt key t
+  let find t (row_var : Row_var.t) = Row_var.Map.find row_var t
+  let find_opt t (row_var : Row_var.t) = Row_var.Map.find_opt row_var t
   let equal = Row_var.equal
+  let get t (row_var : Row_var.t) = find t row_var
+  (* Option.value (Row_var.Map.find_opt row_var t) ~default:{ upper = []; lower = [] } *)
 
-  let get key t =
-    Option.value (Row_var.Map.find_opt key t) ~default:{ upper = []; lower = [] }
-  ;;
-
-  let uppers key t = (get key t).upper
-  let lowers key t = (get key t).lower
+  let uppers t (row_var : Row_var.t) = (get t row_var).upper
+  let lowers t (row_var : Row_var.t) = (get t row_var).lower
 
   (* Append a bound to the variable's upper/lower list; report whether it was new. *)
-  let add_upper key bound t =
-    let b = get key t in
+  let add_upper t row_var bound =
+    let b = get t row_var in
     if List.mem bound ~set:b.upper
     then t, false
-    else Row_var.Map.add key { b with upper = bound :: b.upper } t, true
+    else Row_var.Map.add row_var { b with upper = bound :: b.upper } t, true
   ;;
 
-  let add_lower key bound t =
-    let b = get key t in
+  let add_lower t row_var bound =
+    let b = get t row_var in
     if List.mem bound ~set:b.lower
     then t, false
-    else Row_var.Map.add key { b with lower = bound :: b.lower } t, true
+    else Row_var.Map.add row_var { b with lower = bound :: b.lower } t, true
   ;;
 end
 
-module Ty_var = struct
+module Ty_var_env = struct
   type bounds =
     { upper : Base.t list
     ; lower : Base.t list
@@ -101,41 +99,63 @@ module Ty_var = struct
   type t = bounds Ty_var.Map.t
 
   let empty = Ty_var.Map.empty
-  let find t row_param = Ty_var.Map.find t row_param
-  let find_opt key t = Ty_var.Map.find_opt key t
+  let find t (ty_var : Ty_var.t) = Ty_var.Map.find ty_var t
+  let find_opt t (ty_var : Ty_var.t) = Ty_var.Map.find_opt ty_var t
+  let get t (ty_var : Ty_var.t) = find t ty_var
+  let uppers t (ty_var : Ty_var.t) = (get t ty_var).upper
+  let lowers t (ty_var : Ty_var.t) = (get t ty_var).lower
 
-  let get key t =
-    Option.value (Ty_var.Map.find_opt key t) ~default:{ upper = []; lower = [] }
-  ;;
-
-  let uppers key t = (get key t).upper
-  let lowers key t = (get key t).lower
-
-  (* Append a bound to the variable's upper/lower list; report whether it was new. *)
-  let add_upper key bound t =
-    let b = get key t in
+  let add_upper t ty_var bound =
+    let b = get t ty_var in
     if List.mem bound ~set:b.upper
     then t, false
-    else Ty_var.Map.add key { b with upper = bound :: b.upper } t, true
+    else Ty_var.Map.add ty_var { b with upper = bound :: b.upper } t, true
   ;;
 
-  let add_lower key bound t =
-    let b = get key t in
+  let add_lower t ty_var bound =
+    let b = get t ty_var in
     if List.mem bound ~set:b.lower
     then t, false
-    else Ty_var.Map.add key { b with lower = bound :: b.lower } t, true
+    else Ty_var.Map.add ty_var { b with lower = bound :: b.lower } t, true
   ;;
 end
 
 type t =
-  { row_param : Row_param.t
-  ; row_var : Row_var.t
-  ; ty_var : Ty_var.t
+  { row_param : Row_param_env.t
+  ; row_var : Row_var_env.t
+  ; ty_var : Ty_var_env.t
   ; next_ty_var : int (* counter for minting fresh type variables *)
+  ; next_row_var : int (* counter for minting fresh row variables *)
   }
 
-(* Mint a fresh type variable, advancing the counter. *)
-let fresh_ty_var (t : t) = t.next_ty_var, { t with next_ty_var = t.next_ty_var + 1 }
+let empty =
+  { row_param = Row_param_env.empty
+  ; row_var = Row_var_env.empty
+  ; ty_var = Ty_var_env.empty
+  ; next_ty_var = 0
+  ; next_row_var = 0
+  }
+;;
+
+(* Mint a fresh variable: record it with empty bounds AND advance the counter, so every
+   variable in play was created here and is therefore present for the strict accessors. *)
+let fresh_ty_var (t : t) =
+  let v = t.next_ty_var in
+  ( v
+  , { t with
+      next_ty_var = v + 1
+    ; ty_var = Ty_var.Map.add v Ty_var_env.{ upper = []; lower = [] } t.ty_var
+    } )
+;;
+
+let fresh_row_var (t : t) =
+  let v = t.next_row_var in
+  ( v
+  , { t with
+      next_row_var = v + 1
+    ; row_var = Row_var.Map.add v Row_var_env.{ upper = []; lower = [] } t.row_var
+    } )
+;;
 
 (* == Solving: a variable's current solution + recursive substitution =========
    The CURRENT solution of a flex variable is read ONLY from its bounds recorded in
@@ -148,33 +168,27 @@ let fresh_ty_var (t : t) = t.next_ty_var, { t with next_ty_var = t.next_ty_var +
    Bounds are resolveed before being combined, so [Row.meet]/[join] (and [Base.meet]/
    [join]) only ever see ground rows/types.  N.B. termination relies on the bound
    graph being acyclic (topologically eliminated before solving). *)
-let rec solve_row_var (env : t) v : Row.t =
-  match Row_var.find_opt v env.row_var with
-  | None -> Row.empty
-  | Some Row_var.{ upper; lower } ->
-    (match lower, upper with
-     | _ :: _, _ ->
-       (* lower-bounded (covariant): join of the lowers *)
-       List.fold_left lower ~init:Row.bot ~f:(fun acc r ->
-         Row.join acc (resolve_row env r))
-     | [], _ :: _ ->
-       (* upper-bounded (contravariant): meet of the uppers *)
-       List.fold_left upper ~init:Row.top ~f:(fun acc r ->
-         Row.meet acc (resolve_row env r))
-     | [], [] -> Row.empty)
+let rec solve_row_var (env : t) (var : Row_var.t) : Row.t =
+  let Row_var_env.{ upper; lower } = Row_var_env.get env.row_var var in
+  match lower, upper with
+  | _ :: _, _ ->
+    (* lower-bounded (covariant or invariant): join of the lowers *)
+    List.fold_left lower ~init:Row.bot ~f:(fun acc r -> Row.join acc (resolve_row env r))
+  | [], _ :: _ ->
+    (* upper-bounded (contravariant): meet of the uppers *)
+    List.fold_left upper ~init:Row.top ~f:(fun acc r -> Row.meet acc (resolve_row env r))
+  | [], [] -> Row.empty
 
-and solve_ty_var (env : t) v : Base.t =
-  match Ty_var.find_opt v env.ty_var with
-  | None -> Base.flex v
-  | Some Ty_var.{ upper; lower } ->
-    (match lower, upper with
-     | _ :: _, _ ->
-       List.fold_left lower ~init:Base.bot ~f:(fun acc b ->
-         Base.join acc (resolve_base env b))
-     | [], _ :: _ ->
-       List.fold_left upper ~init:Base.top ~f:(fun acc b ->
-         Base.meet acc (resolve_base env b))
-     | [], [] -> Base.flex v)
+and solve_ty_var (env : t) (var : Ty_var.t) : Base.t =
+  let Ty_var_env.{ upper; lower } = Ty_var_env.get env.ty_var var in
+  match lower, upper with
+  | _ :: _, _ ->
+    List.fold_left lower ~init:Base.bot ~f:(fun acc b ->
+      Base.join acc (resolve_base env b))
+  | [], _ :: _ ->
+    List.fold_left upper ~init:Base.top ~f:(fun acc b ->
+      Base.meet acc (resolve_base env b))
+  | [], [] -> Base.bot
 
 (* Recursively substitute every flex variable by its current solution.  [except]
    leaves one row variable untouched — the one currently being solved. *)

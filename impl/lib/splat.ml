@@ -24,7 +24,9 @@ module Row_help = struct
         (fld_assignment : Field_desc.t Row_param.Map.t)
         (env : Env.t)
     =
-    let Env.Row_param.{ lower; upper } = Env.Row_param.find row_param env.row_param in
+    let Env.Row_param_env.{ lower; upper } =
+      Env.Row_param_env.find row_param env.row_param
+    in
     let row_lower = Row.proj lower label fld_assignment
     and row_upper = Row.proj upper label fld_assignment in
     row_lower, row_upper
@@ -135,23 +137,40 @@ let rec subtype_base ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * P
      upper bound, NOT a split — splitting would be incomplete); then distribute a
      super-union; only then the eager ground rejections (⊤-sub, ⊥-super). *)
   match sub, super with
+  (* -- Bottom sub -- *)
   | Bottom, _ -> env, Prop.valid
+  (* -- Top super -- *)
   | _, Top -> env, Prop.valid
+  (* -- Flex cases -- *)
+  | Flex _, _ | _, Flex _ -> env, Prop.(is_subtype_base ~sub ~super)
+  (* -- Union left & right -- *)
   | Union (sub1, sub2), _ ->
-    let env, prop = subtype_base ~sub:sub1 ~super env in
-    if Prop.is_invalid prop then env, prop else subtype_base ~sub:sub2 ~super env
-  | Flex _, _ | _, Flex _ -> env, Prop.(Atom (is_subtype_base ~sub ~super))
+    let env, prop1 = subtype_base ~sub:sub1 ~super env in
+    let env, prop2 = subtype_base ~sub:sub2 ~super env in
+    env, Prop.conj prop1 prop2
   | _, Union (super1, super2) ->
     let env, prop1 = subtype_base ~sub ~super:super1 env in
     let env, prop2 = subtype_base ~sub ~super:super2 env in
     env, Prop.disj prop1 prop2
-  | _, Bottom -> env, Prop.(invalid (is_subtype_base ~sub ~super))
-  | Top, _ -> env, Prop.(invalid (is_subtype_base ~sub ~super))
+  (* -- Bottom super -- *)
+  | (Prim _ | Shape _ | Top), Bottom ->
+    let fail = Prop.(is_subtype_base ~sub ~super) in
+    env, Prop.invalid fail
+  (* -- Top sub -- *)
+  | Top, (Prim _ | Shape _) ->
+    let fail = Prop.(is_subtype_base ~sub ~super) in
+    env, Prop.invalid fail
+  (* -- Prims -- *)
   | Prim p1, Prim p2 ->
     if Prim.equal p1 p2
     then env, Prop.valid
-    else env, Prop.(invalid (is_subtype_base ~sub ~super))
-  | Prim _, Shape _ | Shape _, Prim _ -> env, Prop.(invalid (is_subtype_base ~sub ~super))
+    else (
+      let fail = Prop.(is_subtype_base ~sub ~super) in
+      env, Prop.invalid fail)
+  | Prim _, Shape _ | Shape _, Prim _ ->
+    let fail = Prop.(is_subtype_base ~sub ~super) in
+    env, Prop.invalid fail
+  (* -- Shapes -- *)
   | Shape sub, Shape super -> subrow ~sub ~super env
 
 (* == Rows ================================================================== *)
@@ -178,12 +197,15 @@ and subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
     per-field sub-field propositions. See [subrow_splat_at] for the gory 
     details *)
 and subrow_splat ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
-  let rec loop labels acc env =
+  let rec loop labels ~acc ~failures env =
     match labels with
-    | [] -> env, Prop.conjs acc
+    | [] when List.is_empty failures -> env, Prop.conjs acc
+    | [] -> env, Prop.invalids failures
     | label :: labels ->
       let env, prop = subrow_splat_at label ~sub ~super env in
-      if Prop.is_invalid prop then env, prop else loop labels (prop :: acc) env
+      let failures = if Prop.is_invalid prop then prop :: failures else failures in
+      let acc = prop :: acc in
+      loop labels ~acc ~failures env
   in
   let labels =
     None
@@ -191,7 +213,7 @@ and subrow_splat ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t 
         @@ Label.Set.elements
         @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
   in
-  loop labels [] env
+  loop labels ~acc:[] ~failures:[] env
 
 (** This is the tricky case: we can't just take row parameters to their bounds  
     since they can co-occur or be dependent on one another in both sub- and 
@@ -260,15 +282,15 @@ and subrow_splat_at label ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t 
      on earlier ones for which we have an assignment (see [loop_params], below) *)
   let row_params_topo =
     let live =
-      Env.Row_param.closure env.row_param (Row_param.Set.union live_sub live_super)
+      Env.Row_param_env.closure env.row_param (Row_param.Set.union live_sub live_super)
     in
-    Env.Row_param.topo env.row_param live
+    Env.Row_param_env.topo env.row_param live
   in
   (* Those row parameters which appear in the bounds of another row parameter
      are depended on by those parameters for their assignments *)
   let depended_on : Row_param.Set.t =
     List.fold_left row_params_topo ~init:Row_param.Set.empty ~f:(fun acc row_param ->
-      let delta = Env.Row_param.row_params_in_bounds env.row_param row_param in
+      let delta = Env.Row_param_env.row_params_in_bounds env.row_param row_param in
       Row_param.Set.(union acc @@ of_list delta))
   in
   (* Apply conditions i-iv (above) to minimize the number of assignments we need 
@@ -302,25 +324,32 @@ and subrow_splat_at label ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t 
     match row_params with
     | row_param :: row_params ->
       let assignments = corners_for row_param fld_assignment in
-      loop_assignments row_param assignments row_params fld_assignment [] env
+      loop_assignments
+        row_param
+        assignments
+        row_params
+        fld_assignment
+        ~acc:[]
+        ~failures:[]
+        env
     | _ ->
       (* We have a complete field assigment so we can project at the current
          label for the subfield proposition *)
       let sub = Row.proj sub label fld_assignment
       and super = Row.proj super label fld_assignment in
       subfield label ~sub ~super env
-  and loop_assignments row_param assigments row_params fld_assignment acc env =
+  and loop_assignments row_param assigments row_params fld_assignment ~acc ~failures env =
     match assigments with
-    | [] -> env, Prop.conjs acc
+    | [] when List.is_empty failures -> env, Prop.conjs acc
+    | [] -> env, Prop.invalids failures
     | assigment :: assigments ->
       let env, prop =
         let fld_assignment = Row_param.Map.add row_param assigment fld_assignment in
         loop_params row_params fld_assignment env
       in
-      if Prop.is_invalid prop
-      then env, prop
-      else
-        loop_assignments row_param assigments row_params fld_assignment (prop :: acc) env
+      let failures = if Prop.is_invalid prop then prop :: failures else failures in
+      let acc = prop :: acc in
+      loop_assignments row_param assigments row_params fld_assignment ~acc ~failures env
   in
   loop_params row_params_topo Row_param.Map.empty env
 
@@ -335,14 +364,15 @@ and subrow_infer_sub
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let rec loop row_vars acc env =
+  let rec loop row_vars ~acc ~failures env =
     match row_vars with
-    | [] -> env, Prop.conjs acc
+    | [] when List.is_empty failures -> env, Prop.conjs acc
+    | [] -> env, Prop.invalids failures
     | row_var :: row_vars ->
       (match Row.partition_at_var sub row_var with
        | None ->
          (* shouldn't happen: [row_var] came from [sub] *)
-         loop row_vars acc env
+         loop row_vars ~acc ~failures env
        | Some (pre, post) ->
          let pre = Row_help.solve_all_except pre row_var env in
          let post = Row_help.solve_all_except post row_var env in
@@ -351,9 +381,11 @@ and subrow_infer_sub
          let env, prop =
            subrow_infer_sub_part row_var ~sub_pre ~sub_post ~sub ~super env
          in
-         if Prop.is_invalid prop then env, prop else loop row_vars (prop :: acc) env)
+         let failures = if Prop.is_invalid prop then prop :: failures else failures in
+         let acc = prop :: acc in
+         loop row_vars ~acc ~failures env)
   in
-  loop sub_row_vars [] env
+  loop sub_row_vars ~acc:[] ~failures:[] env
 
 and subrow_infer_sub_part
       row_var
@@ -388,7 +420,7 @@ and subrow_infer_sub_part
   (* The single residual constraint: ?ρ <: { the per-label fields }. *)
   let bound = Row.Row_simple { known; unknown } in
   let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
-  env, Prop.conjs (Prop.(Atom (is_subrow ~sub:row_var_row ~super:bound)) :: props)
+  env, Prop.conjs (Prop.(is_subrow ~sub:row_var_row ~super:bound) :: props)
 
 (** [subrow_infer_sub_part] at a single [label]: 
     - If  [sub_post] requires the field at every assignment it overwrites any
@@ -415,7 +447,7 @@ and subrow_infer_sub_part_at
       Row_param.Set.of_list
         (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
     in
-    Env.Row_param.topo env.row_param (Env.Row_param.closure env.row_param live)
+    Env.Row_param_env.(topo env.row_param (closure env.row_param live))
   in
   (* We need all assignments during inference *)
   let assignments = Row_help.corner_assignments row_params_topo label env in
@@ -509,14 +541,15 @@ and subrow_infer_super
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let rec loop row_vars acc env =
+  let rec loop row_vars ~acc ~failures env =
     match row_vars with
-    | [] -> env, Prop.conjs acc
+    | [] when List.is_empty failures -> env, Prop.conjs acc
+    | [] -> env, Prop.invalids failures
     | row_var :: row_vars ->
       (match Row.partition_at_var super row_var with
        | None ->
          (* shouldn't happen: [row_var] came from [super] *)
-         loop row_vars acc env
+         loop row_vars ~acc ~failures env
        | Some (pre, post) ->
          let pre = Row_help.solve_all_except pre row_var env in
          let post = Row_help.solve_all_except post row_var env in
@@ -525,9 +558,11 @@ and subrow_infer_super
          let env, prop =
            subrow_infer_super_part row_var ~super_pre ~super_post ~super ~sub env
          in
-         if Prop.is_invalid prop then env, prop else loop row_vars (prop :: acc) env)
+         let acc = prop :: acc
+         and failures = if Prop.is_invalid prop then prop :: failures else failures in
+         loop row_vars ~acc ~failures env)
   in
-  loop super_row_vars [] env
+  loop super_row_vars ~acc:[] ~failures:[] env
 
 and subrow_infer_super_part
       row_var
@@ -562,7 +597,7 @@ and subrow_infer_super_part
   (* The single residual constraint: { the per-label fields } <: ?ρ. *)
   let bound = Row.Row_simple { known; unknown } in
   let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
-  env, Prop.conjs (Prop.(Atom (is_subrow ~sub:bound ~super:row_var_row)) :: props)
+  env, Prop.conjs (Prop.(is_subrow ~sub:bound ~super:row_var_row) :: props)
 
 (** [subrow_infer_super_part] at a single [label]
 
@@ -595,7 +630,7 @@ and subrow_infer_super_part_at
       Row_param.Set.of_list
         (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
     in
-    Env.Row_param.topo env.row_param (Env.Row_param.closure env.row_param live)
+    Env.Row_param_env.(topo env.row_param (closure env.row_param live))
   in
   (* We need all assignments during inference *)
   let assignments = Row_help.corner_assignments row_params_topo label env in
@@ -650,9 +685,10 @@ and subrow_infer_super_part_at
           else if
             Field_desc.is_opt fd_sub
             && Field_desc.is_req (Row.proj super_pre label fld_assignment)
-          then
-            (* Opt </:_req Req *)
-            env, Prop.(invalid (is_subrow ~sub ~super)) :: props
+          then (* Opt </:_req Req *)
+            (
+            let fail = Prop.(is_subrow ~sub ~super) in
+            env, Prop.invalid fail :: props)
           else (
             (* fd_sub.ty must be a subtyped of the merged super field's type: the 
              union of its contributors — ?t and super_post, plus super_pre 
@@ -693,46 +729,37 @@ and subrow_infer_sub_super
   let env, prop_sub =
     subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super env) env
   in
-  if Prop.is_invalid prop_sub
-  then env, prop_sub
-  else (
-    let env, prop_super =
-      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
-    in
-    env, Prop.conj prop_sub prop_super)
+  let env, prop_super =
+    subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
+  in
+  env, Prop.conj prop_sub prop_super
 
 (* == Simple rows =========================================================== *)
 
 and subrow_simple ~(sub : Row.Simple.t) ~(super : Row.Simple.t) (env : Env.t)
   : Env.t * Prop.t
   =
+  let rec loop labels ~acc ~failures env =
+    match labels with
+    | [] when List.is_empty failures -> env, Prop.conjs acc
+    | [] -> env, Prop.invalids failures
+    | label :: labels ->
+      let env, prop =
+        let sub = Row.Simple.proj sub label
+        and super = Row.Simple.proj super label in
+        subfield label ~sub ~super env
+      in
+      let failures = if Prop.is_invalid prop then prop :: failures else failures in
+      let acc = prop :: acc in
+      loop labels ~acc ~failures env
+  in
   let labels =
     let labels_sub = Row.Simple.label_set sub
     and labels_super = Row.Simple.label_set super in
     let known = Label.Set.(elements @@ union labels_sub labels_super) in
     None :: List.map known ~f:Option.some
   in
-  subrow_simple_help labels ~sub ~super [] env
-
-and subrow_simple_help
-      labels
-      ~(sub : Row.Simple.t)
-      ~(super : Row.Simple.t)
-      (acc : Prop.t list)
-      (env : Env.t)
-  : Env.t * Prop.t
-  =
-  match labels with
-  | label :: labels ->
-    let env, prop =
-      let sub = Row.Simple.proj sub label
-      and super = Row.Simple.proj super label in
-      subfield label ~sub ~super env
-    in
-    if Prop.is_invalid prop
-    then env, prop
-    else subrow_simple_help labels ~sub ~super (prop :: acc) env
-  | [] -> env, Prop.conjs acc
+  loop labels ~acc:[] ~failures:[] env
 
 (* == Field descriptors ===================================================== *)
 
@@ -747,7 +774,9 @@ and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
      field is a subfield exactly when its type is a subtype. *)
   if Field_req.lteq sub.req super.req
   then subtype_base ~sub:sub.base ~super:super.base env
-  else env, Prop.(invalid (is_subfield label ~sub ~super))
+  else (
+    let fail = Prop.(is_subfield label ~sub ~super) in
+    env, Prop.(invalid fail))
 ;;
 
 (* == Dispatch: record variable constraints + their transitive implications ===
@@ -755,144 +784,118 @@ and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
    variables.  [dispatch] walks that proposition, records each variable constraint in
    [env], and for every NEW bound generates the implied transitive proposition
    (lower <: upper through the variable) which it dispatches in turn.  Generating
-   implications only for newly-recorded bounds is what makes the recursion stop.
-   This is constraint closure by propagation — it does NOT assign values to
-   variables. *)
+   implications only for newly-recorded bounds is what makes the recursion stop. *)
 
-(* a bare row variable [|?ρ|] — the shape [subrow_infer_*] emits for a flex row var *)
-let as_row_var (r : Row.t) : Row_var.t option =
-  match r with
-  | Row.Row_splat { elems = [ Row.Splat_elem.Flex v ] } -> Some v
-  | _ -> None
-;;
-
-let rec dispatch (env : Env.t) (prop : Prop.t) : Env.t * Prop.t =
+let rec tell_prop (prop : Prop.t) (env : Env.t) : Env.t * Prop.t =
   match prop with
-  | Prop.Conj props ->
-    List.fold_left props ~init:(env, Prop.valid) ~f:(fun (env, acc) p ->
-      if Prop.is_invalid acc
-      then env, acc
-      else (
-        let env, p = dispatch env p in
-        env, Prop.conj acc p))
-  | Prop.Disj { props; _ } ->
-    (* try each branch from the same [env]; the first that holds wins, otherwise the
-       last (invalid) result is returned — and an empty [props] is already invalid *)
-    let rec branches last = function
-      | [] -> last
-      | p :: rest ->
-        let env', res = dispatch env p in
-        if Prop.is_invalid res then branches (env', res) rest else env', res
-    in
-    branches (env, prop) props
-  | Prop.Atom a -> dispatch_atom env a
+  | Prop.Conj props -> tell_conj props ~acc:[] ~failures:[] env
+  | Prop.Disj { props; failures } -> tell_disj props ~acc:[] ~failures env
+  | Prop.Atom atom -> tell_atom atom env
 
-and dispatch_atom (env : Env.t) (a : Prop.atom) : Env.t * Prop.t =
-  match a with
-  | Prop.Subtype_base { sub; super } ->
-    let env, r1 =
-      match sub with
-      | Base.Flex v -> record_ty_upper env v super
-      | _ -> env, Prop.valid
-    in
-    if Prop.is_invalid r1
-    then env, r1
+and tell_disj props ~acc ~failures env =
+  match props with
+  | [] -> env, Prop.Disj { failures; props = acc }
+  | prop :: props ->
+    let env, prop = tell_prop prop env in
+    if Prop.is_valid prop
+    then env, prop
+    else if Prop.is_invalid prop
+    then (
+      let failures = prop :: failures in
+      tell_disj props ~acc ~failures env)
     else (
-      match super with
-      | Base.Flex v ->
-        let env, r2 = record_ty_lower env v sub in
-        env, Prop.conj r1 r2
-      | _ -> env, r1)
-  | Prop.Subrow { sub; super } ->
-    (match as_row_var sub, as_row_var super with
-     | Some v, _ -> record_row_upper env v super
-     | _, Some v -> record_row_lower env v sub
-     | None, None -> env, Prop.valid)
-  | Prop.Subfield _ -> env, Prop.valid
+      let acc = prop :: acc in
+      tell_disj props ~acc ~failures env)
 
-(* record a new bound on a variable, then dispatch the implications it forms with the
-   variable's existing OPPOSITE bounds (lower <: upper) *)
-and record_ty_upper env v u =
-  let u = Base.canon u in
-  let ty_var, is_new = Env.Ty_var.add_upper v u env.ty_var in
+and tell_conj props ~acc ~failures env =
+  match props with
+  | [] when List.is_empty failures -> env, Prop.conjs acc
+  | [] -> env, Prop.invalids failures
+  | prop :: props ->
+    let env, prop = tell_prop prop env in
+    let failures = if Prop.is_invalid prop then prop :: failures else failures
+    and acc = prop :: acc in
+    tell_conj props ~acc ~failures env
+
+and tell_atom (atom : Prop.atom) (env : Env.t) : Env.t * Prop.t =
+  match atom with
+  | Prop.Subtype_base { sub; super } -> tell_atom_base ~sub ~super env
+  | Prop.Subrow { sub; super } -> tell_atom_row ~sub ~super env
+  | Prop.Subfield { label; sub; super } ->
+    (* Shouldn't happen *)
+    subfield label ~sub ~super env
+
+and tell_atom_base ~sub ~super env =
+  match sub, super with
+  | Base.Flex var_sub, Base.Flex var_super ->
+    let env, prop1 = record_ty_upper var_sub super env in
+    let env, prop2 = record_ty_lower sub var_super env in
+    env, Prop.conj prop1 prop2
+  | Base.Flex var_sub, _ -> record_ty_upper var_sub super env
+  | _, Base.Flex var_super -> record_ty_lower sub var_super env
+  | _ -> subtype_base ~sub ~super env
+
+and tell_atom_row ~sub ~super env =
+  match Row.as_row_var sub, Row.as_row_var super with
+  | Some _var_sub, Some _var_super ->
+    (* Shouldn't happen? *)
+    env, Prop.valid
+  | Some var_sub, _ -> record_row_upper var_sub super env
+  | _, Some var_super -> record_row_lower sub var_super env
+  | _, _ -> subrow ~sub ~super env
+
+and record_ty_upper var_sub super env =
+  let super = Base.canon super in
+  let ty_var, is_new = Env.Ty_var_env.add_upper env.ty_var var_sub super in
   let env = { env with ty_var } in
   if not is_new
   then env, Prop.valid
-  else
-    List.fold_left
-      (Env.Ty_var.lowers v env.ty_var)
-      ~init:(env, Prop.valid)
-      ~f:(fun (env, acc) l ->
-        if Prop.is_invalid acc
-        then env, acc
-        else (
-          let env, prop = subtype_base ~sub:l ~super:u env in
-          let env, p = dispatch env prop in
-          env, Prop.conj acc p))
+  else (
+    let subs = Env.Ty_var_env.lowers env.ty_var var_sub in
+    let props = List.map subs ~f:(fun sub -> Prop.is_subtype_base ~sub ~super) in
+    tell_conj props ~acc:[] ~failures:[] env)
 
-and record_ty_lower env v l =
-  let l = Base.canon l in
-  let ty_var, is_new = Env.Ty_var.add_lower v l env.ty_var in
+and record_ty_lower sub var_super env =
+  let sub = Base.canon sub in
+  let ty_var, is_new = Env.Ty_var_env.add_lower env.ty_var var_super sub in
   let env = { env with ty_var } in
   if not is_new
   then env, Prop.valid
-  else
-    List.fold_left
-      (Env.Ty_var.uppers v env.ty_var)
-      ~init:(env, Prop.valid)
-      ~f:(fun (env, acc) u ->
-        if Prop.is_invalid acc
-        then env, acc
-        else (
-          let env, prop = subtype_base ~sub:l ~super:u env in
-          let env, p = dispatch env prop in
-          env, Prop.conj acc p))
+  else (
+    let supers = Env.Ty_var_env.uppers env.ty_var var_super in
+    let props = List.map supers ~f:(fun super -> Prop.is_subtype_base ~sub ~super) in
+    tell_conj props ~acc:[] ~failures:[] env)
 
-and record_row_upper env v u =
-  let u = Row.canon u in
-  let row_var, is_new = Env.Row_var.add_upper v u env.row_var in
+and record_row_upper (var_sub : Row_var.t) (super : Row.t) (env : Env.t) =
+  let super = Row.canon super in
+  let row_var, is_new = Env.Row_var_env.add_upper env.row_var var_sub super in
   let env = { env with row_var } in
   if not is_new
   then env, Prop.valid
-  else
-    List.fold_left
-      (Env.Row_var.lowers v env.row_var)
-      ~init:(env, Prop.valid)
-      ~f:(fun (env, acc) l ->
-        if Prop.is_invalid acc
-        then env, acc
-        else (
-          let env, prop = subrow ~sub:l ~super:u env in
-          let env, p = dispatch env prop in
-          env, Prop.conj acc p))
+  else (
+    let subs = Env.Row_var_env.lowers env.row_var var_sub in
+    let props = List.map subs ~f:(fun sub -> Prop.is_subrow ~sub ~super) in
+    tell_conj props ~acc:[] ~failures:[] env)
 
-and record_row_lower env v l =
-  let l = Row.canon l in
-  let row_var, is_new = Env.Row_var.add_lower v l env.row_var in
+and record_row_lower (sub : Row.t) (var_super : Row_var.t) (env : Env.t) =
+  let sub = Row.canon sub in
+  let row_var, is_new = Env.Row_var_env.add_lower env.row_var var_super sub in
   let env = { env with row_var } in
   if not is_new
   then env, Prop.valid
-  else
-    List.fold_left
-      (Env.Row_var.uppers v env.row_var)
-      ~init:(env, Prop.valid)
-      ~f:(fun (env, acc) u ->
-        if Prop.is_invalid acc
-        then env, acc
-        else (
-          let env, prop = subrow ~sub:l ~super:u env in
-          let env, p = dispatch env prop in
-          env, Prop.conj acc p))
+  else (
+    let supers = Env.Row_var_env.uppers env.row_var var_super in
+    let props = List.map supers ~f:(fun super -> Prop.is_subrow ~sub ~super) in
+    tell_conj props ~acc:[] ~failures:[] env)
 ;;
 
-(* Top-level entry points: check a subtype / subrow query, recording and closing the
-   variable constraints it implies. *)
-let check ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * Prop.t =
+(* ==Top-level entry points ================================================= *)
+let tell_subtype ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * Prop.t =
   let env, prop = subtype_base ~sub ~super env in
-  dispatch env prop
+  tell_prop prop env
 ;;
 
-let check_row ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
+let tell_subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
   let env, prop = subrow ~sub ~super env in
-  dispatch env prop
+  tell_prop prop env
 ;;

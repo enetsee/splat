@@ -4,17 +4,18 @@ module Field_desc = Repr.Field_desc
 module Field_req = Repr.Field_req
 module Prim = Repr.Prim
 
-let env0 =
-  { Env.row_param = Env.Row_param.empty
-  ; row_var = Env.Row_var.empty
-  ; ty_var = Env.Ty_var.empty
-  ; next_ty_var = 0
-  }
-;;
+let env0 = Env.empty
+
+(* All query variables are minted through the env so each is recorded (empty bounds) once;
+   the strict Env accessors then flag any unminted var as a bug.  [env_q] carries them. *)
+let tv0, env_q = Env.fresh_ty_var env0
+let tv1, env_q = Env.fresh_ty_var env_q
+let rv0, env_q = Env.fresh_row_var env_q
+let rv1, env_q = Env.fresh_row_var env_q
 
 (* a query is ACCEPTED when its closed proposition isn't invalid *)
 let accepts (_, p) = not (Prop.is_invalid p)
-let holds ~sub ~super = accepts (Splat.check ~sub ~super env0)
+let holds ~sub ~super = accepts (Splat.tell_subtype ~sub ~super env0)
 
 (* == an INDEPENDENT brute per-field subtype oracle (ground types only) ======
    Re-implements the per-field structural subtype relation directly, so the
@@ -107,7 +108,7 @@ let arb_triple =
 let chain = [ Base.bot; Base.nat; Base.top ]
 
 let rec gen_chain fuel =
-  let leaves = QCheck.Gen.oneofl (chain @ [ Base.flex 0; Base.flex 1 ]) in
+  let leaves = QCheck.Gen.oneofl (chain @ [ Base.flex tv0; Base.flex tv1 ]) in
   if fuel <= 0
   then leaves
   else
@@ -149,8 +150,8 @@ let arb_chain_pair =
     QCheck.Gen.(pair (gen_chain 2) (gen_chain 2))
 ;;
 
-(* a starting env whose fresh-var counter is above the query's flex ids *)
-let env_hi = { env0 with next_ty_var = 1000 }
+(* the query vars are already minted (and recorded) in [env_q]; alias for the differentials *)
+let env_hi = env_q
 
 (* SOLUTION test: single-flex queries (?t0 on at most one side, no var-var) so the
    solver yields a CONCRETE value we can substitute back and check. *)
@@ -173,8 +174,8 @@ let gen_solution_pair =
   QCheck.Gen.(
     let g = gen_ground_chain 2 in
     oneof
-      [ map (fun x -> Base.flex 0, x) g
-      ; map (fun x -> x, Base.flex 0) g
+      [ map (fun x -> Base.flex tv0, x) g
+      ; map (fun x -> x, Base.flex tv0) g
       ; map2 (fun a b -> a, b) g g
       ])
 ;;
@@ -185,7 +186,7 @@ let arb_solution =
 
 (* ?t0's solved value from a closed env; an unconstrained var can be anything (⊥) *)
 let solution env =
-  match Env.solve_ty_var env 0 with
+  match Env.solve_ty_var env tv0 with
   | Base.Flex _ -> Base.bot
   | t -> t
 ;;
@@ -250,7 +251,8 @@ let gen1_of gen_simple =
     let var_side =
       map2
         (fun pre post ->
-           Row.splat (Option.to_list pre @ [ Row.Splat_elem.flex 0 ] @ Option.to_list post))
+           Row.splat
+             (Option.to_list pre @ [ Row.Splat_elem.flex rv0 ] @ Option.to_list post))
         (opt inline)
         (opt inline)
     in
@@ -303,7 +305,7 @@ let exists_witness2 sub super =
     (fun s0 ->
        List.exists
          (fun s1 ->
-            let asn = [ 0, s0; 1, s1 ] in
+            let asn = [ rv0, s0; rv1, s1 ] in
             gsubrow (subst_vars asn sub) (subst_vars asn super))
          row_universe)
     row_universe
@@ -320,9 +322,9 @@ let gen2_of gen_simple =
         (fun a b c ->
            Row.splat
              (Option.to_list a
-              @ [ Row.Splat_elem.flex 0 ]
+              @ [ Row.Splat_elem.flex rv0 ]
               @ Option.to_list b
-              @ [ Row.Splat_elem.flex 1 ]
+              @ [ Row.Splat_elem.flex rv1 ]
               @ Option.to_list c))
         oi
         oi
@@ -338,7 +340,7 @@ let gen2_of gen_simple =
     oneof
       [ map2 (fun v g -> v, g) two_var_side ground (* ?ρ0,?ρ1 both on sub *)
       ; map2 (fun v g -> g, v) two_var_side ground (* both on super *)
-      ; map2 (fun s0 s1 -> s0, s1) (var_side 0) (var_side 1) (* one var each side *)
+      ; map2 (fun s0 s1 -> s0, s1) (var_side rv0) (var_side rv1) (* one var each side *)
       ])
 ;;
 
@@ -372,7 +374,7 @@ and ground_simple (s : Row.Simple.t) : Row.Simple.t =
 
 (* Recover ?ρ0's solved row from a closed env, grounded to a concrete simple row. *)
 let recover env =
-  match Env.solve_row_var env 0 with
+  match Env.solve_row_var env rv0 with
   | Row.Row_simple s -> ground_simple s
   | Row.Row_splat _ as r ->
     (match Row.canon r with
@@ -409,9 +411,9 @@ let unit_tests =
   ; (* recording + transitive closure across two queries: ?t0 gets upper [nat] then
        lower [bool]; the implied bool <: nat is dispatched and fails. *)
     Alcotest.test_case "flex transitive closure" `Quick (fun () ->
-      let env1, p1 = Splat.check ~sub:(Base.flex 0) ~super:Base.nat env0 in
+      let env1, p1 = Splat.tell_subtype ~sub:(Base.flex tv0) ~super:Base.nat env_q in
       Alcotest.(check bool) "?t0 <: nat accepted" true (not (Prop.is_invalid p1));
-      let _, p2 = Splat.check ~sub:Base.bool ~super:(Base.flex 0) env1 in
+      let _, p2 = Splat.tell_subtype ~sub:Base.bool ~super:(Base.flex tv0) env1 in
       Alcotest.(check bool) "bool <: ?t0 <: nat rejected" true (Prop.is_invalid p2))
   ]
 ;;
@@ -472,7 +474,9 @@ let property_tests =
          ~name:"flex differential: check = exists-witness"
          arb_chain_pair
          (fun (a, b) ->
-            Bool.equal (accepts (Splat.check ~sub:a ~super:b env_hi)) (exists_witness a b)))
+            Bool.equal
+              (accepts (Splat.tell_subtype ~sub:a ~super:b env_hi))
+              (exists_witness a b)))
   ; (* SOLUTION soundness: when a single-flex query is accepted, the value the solver
        assigns to ?t0 actually makes the original hold (the recorded bounds + the
        solver produce a real witness). *)
@@ -482,7 +486,7 @@ let property_tests =
          ~name:"solution is a witness"
          arb_solution
          (fun (a, b) ->
-            let env, p = Splat.check ~sub:a ~super:b env_hi in
+            let env, p = Splat.tell_subtype ~sub:a ~super:b env_hi in
             Prop.is_invalid p
             ||
             let s0 = solution env in
@@ -498,7 +502,7 @@ let property_tests =
          arb_row_query
          (fun (sub, super) ->
             Bool.equal
-              (accepts (Splat.check_row ~sub ~super env0))
+              (accepts (Splat.tell_subrow ~sub ~super env_q))
               (exists_witness_row sub super)))
   ; (* INFERENCE + SOLVING round-trip: an erased example (a row var standing in for a
        concrete witness) should be accepted AND let us recover a solution.  We assert the
@@ -513,7 +517,7 @@ let property_tests =
          arb_row_query
          (fun (sub, super) ->
             QCheck.assume (exists_witness_row sub super);
-            let env, p = Splat.check_row ~sub ~super env0 in
+            let env, p = Splat.tell_subrow ~sub ~super env_q in
             Prop.is_invalid p
             ||
             let sol = recover env in
@@ -527,7 +531,7 @@ let property_tests =
          ~name:"row differential (2 vars): SOUND (accept ⇒ witness)"
          arb_row_query2
          (fun (sub, super) ->
-            (not (accepts (Splat.check_row ~sub ~super env0)))
+            (not (accepts (Splat.tell_subrow ~sub ~super env_q)))
             || exists_witness2 sub super))
   ]
 ;;
@@ -806,7 +810,7 @@ let () =
         if exists_witness_row sub super
         then (
           incr wit;
-          if not (accepts (Splat.check_row ~sub ~super env0)) then incr over)
+          if not (accepts (Splat.tell_subrow ~sub ~super env_q)) then incr over)
       done;
       100. *. float_of_int !over /. float_of_int (max 1 !wit)
     in
@@ -818,7 +822,7 @@ let () =
         if exists_witness2 sub super
         then (
           incr wit;
-          if not (accepts (Splat.check_row ~sub ~super env0)) then incr over)
+          if not (accepts (Splat.tell_subrow ~sub ~super env_q)) then incr over)
       done;
       100. *. float_of_int !over /. float_of_int (max 1 !wit)
     in
@@ -840,14 +844,14 @@ let () =
         let witness =
           List.find_opt
             (fun (s0, s1) ->
-               let a = [ 0, s0; 1, s1 ] in
+               let a = [ rv0, s0; rv1, s1 ] in
                gsubrow (subst_vars a sub) (subst_vars a super))
             (List.concat_map
                (fun a -> List.map (fun b -> a, b) row_universe)
                row_universe)
         in
         match witness with
-        | Some (s0, s1) when not (accepts (Splat.check_row ~sub ~super env0)) ->
+        | Some (s0, s1) when not (accepts (Splat.tell_subrow ~sub ~super env_q)) ->
           Printf.eprintf
             "\nCONCRETE over-reject:\n  sub   = %s\n  super = %s\n"
             (Row.to_string sub)
