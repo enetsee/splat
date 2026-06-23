@@ -713,6 +713,42 @@ and subrow_infer_super_part_at
     env, field, Prop.conjs props
 
 (* -- Row variables in both sub- and super-row ------------------------------ *)
+
+(** Exactly ONE row variable on each side: couple them through a fresh intermediary row
+    [mid] (a fresh field per label) instead of resolving either side's variable to the
+    empty row.  [sub <: mid] bounds [?ρ_sub] from above and [mid <: super] bounds
+    [?ρ_super] from below; [mid]'s fresh type variables link the two, so [?ρ_sub]'s
+    contribution flows through to [?ρ_super].  Sound by transitivity ([sub <: mid <:
+    super]).  [mid]'s requiredness is fixed [Req] (measured far better than [Opt] —
+    forcing the sub side [Req] over-rejects much less than forcing the super side [Opt]),
+    so the keep-both requiredness gap remains; the point is that the cross-side coupling
+    is no longer dropped. *)
+and subrow_infer_couple
+      ~(sub : Row.t)
+      ~(sub_row_var : Row_var.t)
+      ~(super : Row.t)
+      ~(super_row_var : Row_var.t)
+      (env : Env.t)
+  : Env.t * Prop.t
+  =
+  let fresh_req_field env =
+    let ty_var, env = Env.fresh_ty_var env in
+    env, Field_desc.req (Base.flex ty_var)
+  in
+  let env, known =
+    Label.Set.fold
+      (fun lbl (env, known) ->
+         let env, field = fresh_req_field env in
+         env, Label.Map.add lbl field known)
+      (Label.Set.union (Row.label_set sub) (Row.label_set super))
+      (env, Label.Map.empty)
+  in
+  let env, unknown = fresh_req_field env in
+  let mid = Row.Row_simple { known; unknown } in
+  let env, prop_sub = subrow_infer_sub ~sub [ sub_row_var ] ~super:mid env in
+  let env, prop_super = subrow_infer_super ~sub:mid ~super [ super_row_var ] env in
+  env, Prop.conj prop_sub prop_super
+
 and subrow_infer_sub_super
       ~(sub : Row.t)
       ~(sub_row_vars : Row_var.t list)
@@ -721,18 +757,23 @@ and subrow_infer_sub_super
       (env : Env.t)
   : Env.t * Prop.t
   =
-  (* Both sides carry row variables.  We bound EVERY variable on each side by reusing
-     the one-sided solvers: resolve the OTHER side's variables to their current
-     solutions (an unsolved one becomes the empty row), making it concrete, then solve
-     this side against it.  This is sound but DECOUPLED — the cross-side
-     ?ρ_sub ↔ ?ρ_super coupling is dropped. *)
-  let env, prop_sub =
-    subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super env) env
-  in
-  let env, prop_super =
-    subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
-  in
-  env, Prop.conj prop_sub prop_super
+  match sub_row_vars, super_row_vars with
+  | [ sub_row_var ], [ super_row_var ] ->
+    subrow_infer_couple ~sub ~sub_row_var ~super ~super_row_var env
+  | _ ->
+    (* More than one row variable on a side: a side's field is then a merge of two
+       unknowns, which has no sound per-label coupling, so we fall back to the DECOUPLED
+       solver — bound every variable on each side by resolving the OTHER side's variables
+       to their current solutions (an unsolved one becomes the empty row), making it
+       concrete, then solve this side against it.  Sound but the cross-side
+       ?ρ_sub ↔ ?ρ_super coupling is dropped. *)
+    let env, prop_sub =
+      subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super env) env
+    in
+    let env, prop_super =
+      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
+    in
+    env, Prop.conj prop_sub prop_super
 
 (* == Simple rows =========================================================== *)
 
