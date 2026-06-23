@@ -220,11 +220,17 @@ and subrow_splat ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t 
 
       ii) If a free row parameter occurs in both sub- and super-rows but will
           always be masked by the assignement of another row parameter to its
-          right in the sub-row we need only consider its upper-bound assignment
+          right in the sub-row then it cannot contribute to the sub-row, only
+          the super-row, so we need only consider its lower-bound assignment
+          (the assignment that minimises the super-row, i.e. the hardest case 
+          for `sub <: super`)
 
       iii) If a free row parameter occurs in both sub- and super-rows but will
           always be masked by the assignement of another row parameter to its
-          right in the super-row we need only consider its lower-bound assignment
+          right in the super-row then it cannot contribute to the super-row, only
+          the sub-row, so we need only consider its upper-bound assignment
+          (the assignment that maximizes the sub-row, i.e. the hardest case for
+          `sub <: super`)
 
       iv) If a free row parameter occurs in both sub- and super-rows, will
         always have requiredness [Opt] in its assignment and can never be masked
