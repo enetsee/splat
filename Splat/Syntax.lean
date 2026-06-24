@@ -28,9 +28,9 @@ inductive Prim : Type where
   | nat  : Prim
 deriving DecidableEq, Repr
 
-/- ------------------------------------------------------------------ -/
-/- ## 1. Syntax                                                        -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 1. Syntax                                                               -/
+/- -------------------------------------------------------------------------- -/
 
 /-
   Base, FieldDesc, Row, SplatElem are mutually recursive:
@@ -79,9 +79,9 @@ structure SimpleRow where
 /-- A ground environment: maps each rigid row parameter to a concrete simple row. -/
 abbrev GEnv := RowParam → SimpleRow
 
-/- ------------------------------------------------------------------ -/
-/- ## 2. Duplicate-free key lists                                      -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 2. Duplicate-free key lists                                             -/
+/- -------------------------------------------------------------------------- -/
 
 /-- Keep the first occurrence of each label. -/
 def nubLabels : List Label → List Label
@@ -142,9 +142,9 @@ theorem map_fst_eq (f : Label → Label × FieldDesc) (hf : ∀ l, (f l).1 = l) 
     -- `(a :: as).map f = f a :: as.map f`; map `.1` over it; rewrite head by `hf` and tail by IH.
     rw [List.map_cons, List.map_cons, hf a, ih]
 
-/- ------------------------------------------------------------------ -/
-/- ## 3. Projection and its characterisation lemmas                   -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 3. Projection and its characterisation lemmas                           -/
+/- -------------------------------------------------------------------------- -/
 
 /-- Project a simple row at a label.
     Returns the stored descriptor, or the `unknown` descriptor if the label is absent. -/
@@ -199,9 +199,9 @@ theorem proj_not_mem (r : SimpleRow) (l : Label) (h : l ∉ r.known.map Prod.fst
   unfold proj
   rw [lookup_eq_none_keys r.known l h]
 
-/- ------------------------------------------------------------------ -/
-/- ## 4. Field and row merge                                           -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 4. Field and row merge                                                  -/
+/- -------------------------------------------------------------------------- -/
 
 /-- Rightmost-wins merge of two field descriptors (OCaml `merge_field_desc`).
     • Right `Req t`               → `Req t`            (right Req overrides everything)
@@ -245,9 +245,9 @@ theorem proj_mergeSimple (left right : SimpleRow) (l : Label) :
     rw [mem_nubLabels, List.mem_append, not_or] at h
     rw [lookup_eq_none_keys left.known l h.1, lookup_eq_none_keys right.known l h.2]
 
-/- ------------------------------------------------------------------ -/
-/- ## 5. Normalisation and row evaluation                             -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 5. Normalisation and row evaluation                                     -/
+/- -------------------------------------------------------------------------- -/
 
 /-- Turn a raw (possibly duplicate-keyed) field list into a duplicate-free `SimpleRow`,
     keeping the first occurrence of each label.  `proj` is preserved (see `proj_normalize`). -/
@@ -276,9 +276,9 @@ theorem proj_normalize_simplerow (r : SimpleRow) (l : Label) :
     proj (normalize r.known r.unknown) l = proj r l := by
   rw [proj_normalize]; rfl
 
-/- ------------------------------------------------------------------ -/
-/- ## 6. Distinguished rows                                            -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 6. Distinguished rows                                                   -/
+/- -------------------------------------------------------------------------- -/
 
 /-- The empty / merge-identity row: every absent field is optional at ⊥ (OCaml `Simple.empty`). -/
 def emptyRow : SimpleRow := ⟨[], .opt .bot, List.nodup_nil⟩
@@ -289,9 +289,9 @@ def botRow : SimpleRow := ⟨[], .req .bot, List.nodup_nil⟩
 /-- The top row: every absent field is optional at ⊤ (OCaml `Simple.top`). -/
 def topRow : SimpleRow := ⟨[], .opt .top, List.nodup_nil⟩
 
-/- ------------------------------------------------------------------ -/
-/- ## 7. Row evaluation under a ground environment                    -/
-/- ------------------------------------------------------------------ -/
+/- -------------------------------------------------------------------------- -/
+/- ## 7. Row evaluation under a ground environment                            -/
+/- -------------------------------------------------------------------------- -/
 
 /-- Evaluate a single splat element under a ground environment. -/
 def evalElem (ρ : GEnv) : SplatElem → SimpleRow
