@@ -444,7 +444,7 @@ structure Bounds where
 /-- The parameter-bounds environment Γ: a finite map from each declared parameter to its bounds,
     modelled as a partial function (`none` = not in the domain).  This is the minimal slice of
     the eventual full `Env` that the well-formedness predicate needs (OCaml `Ty_param_env.t`). -/
-abbrev ParamEnv := Ty_param → Option Bounds
+abbrev TyParamEnv := Ty_param → Option Bounds
 
 /-- A base is *shape-or-bottom* — the requirement on a parameter's bounds for that parameter to
     be usable at *spread* position, where its bound's row must be projectable (OCaml
@@ -460,7 +460,7 @@ def ShapeOrBot (b : Base) : Prop := b = .bot ∨ ∃ r, b = .shape r
    deliberately, does not by itself rule out cyclic bounds; acyclicity is a separate hypothesis
    added where the topological machinery needs it). -/
 mutual
-  def WfBase (Γ : ParamEnv) : Base → Prop
+  def WfBase (Γ : TyParamEnv) : Base → Prop
     | .top         => True
     | .bot         => True
     | .prim _      => True
@@ -468,23 +468,23 @@ mutual
     | .shape r     => WfRow Γ r
     | .rigid α     => (Γ α).isSome = true        -- declared; any bounds (resolved by F-sub)
 
-  def WfRow (Γ : ParamEnv) : Row → Prop
+  def WfRow (Γ : TyParamEnv) : Row → Prop
     | .simple fs u => WfFields Γ fs ∧ WfField Γ u
     | .splat es    => WfElems Γ es
 
-  def WfField (Γ : ParamEnv) : FieldDesc → Prop
+  def WfField (Γ : TyParamEnv) : FieldDesc → Prop
     | .req b => WfBase Γ b
     | .opt b => WfBase Γ b
 
-  def WfFields (Γ : ParamEnv) : List (Label × FieldDesc) → Prop
+  def WfFields (Γ : TyParamEnv) : List (Label × FieldDesc) → Prop
     | []           => True
     | (_, d) :: fs => WfField Γ d ∧ WfFields Γ fs
 
-  def WfElems (Γ : ParamEnv) : List SplatElem → Prop
+  def WfElems (Γ : TyParamEnv) : List SplatElem → Prop
     | []      => True
     | e :: es => WfElem Γ e ∧ WfElems Γ es
 
-  def WfElem (Γ : ParamEnv) : SplatElem → Prop
+  def WfElem (Γ : TyParamEnv) : SplatElem → Prop
     | .spread .bot         => True                -- the bottom row
     | .spread (.shape r)   => WfRow Γ r           -- an inline row (simple or splat)
     | .spread (.rigid α)   =>                     -- a rigid row parameter: bounds shape/bottom
@@ -500,7 +500,7 @@ end
     is itself a well-formed base.  A single quantification over the domain — together with the
     shallow `rigid` arms above — is what makes the per-term predicates structural while still
     transitively constraining a parameter reachable only through another's bound. -/
-def WfEnv (Γ : ParamEnv) : Prop :=
+def WfEnv (Γ : TyParamEnv) : Prop :=
   ∀ α b, Γ α = some b → WfBase Γ b.lower ∧ WfBase Γ b.upper
 
 end Splat

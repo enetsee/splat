@@ -2,3 +2,4 @@
 import Splat.Syntax
 import Splat.Subtyping
 import Splat.Denotation
+import Splat.Subrow.PerLabel
