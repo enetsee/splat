@@ -1,92 +1,74 @@
 open StdLabels
 open Repr
 
-module Row_param_env = struct
+module Ty_param_env = struct
   type bounds =
-    { upper : Row.t
-    ; lower : Row.t
+    { upper : Base.t
+    ; lower : Base.t
     }
 
-  type t = bounds Row_param.Map.t
+  type t = bounds Ty_param.Map.t
 
-  let empty = Row_param.Map.empty
-  let find t row_param = Row_param.Map.find t row_param
-  let add t row_param ~upper ~lower = Row_param.Map.add row_param { upper; lower } t
-  let remove t row_param = Row_param.Map.remove row_param t
+  let empty = Ty_param.Map.empty
+  let find ty_param t = Ty_param.Map.find ty_param t
+  let add t ty_param ~upper ~lower = Ty_param.Map.add ty_param { upper; lower } t
+  let remove t ty_param = Ty_param.Map.remove ty_param t
 
-  let row_params_in_bounds t row_param =
-    let { upper; lower } = Row_param.Map.find row_param t in
-    Row_param.Set.elements
-    @@ Row_param.Set.union Row.(row_param_set upper) Row.(row_param_set lower)
+  (* The rigid type parameters a [base] mentions at SPREAD position — i.e. those a
+     bound's projection would look up in the corner [fld_assignment].  A param nested
+     in a field TYPE (e.g. the [#b] of [shape({x: #b})]) is carried symbolically by the
+     corner field and resolved by [subtype_base]'s F-sub rule, so it is NOT a corner
+     dependency.  (Well-formed param bounds are shapes / bottom; other shapes give ∅.) *)
+  let type_params_in_base (b : Base.t) : Ty_param.Set.t =
+    match b with
+    | Base.Shape r -> Row.spread_param_set r
+    | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
+      Ty_param.Set.empty
   ;;
 
-  let closure t row_params =
+  let type_params_in_bounds t ty_param =
+    let { upper; lower } = Ty_param.Map.find ty_param t in
+    Ty_param.Set.elements
+    @@ Ty_param.Set.union (type_params_in_base upper) (type_params_in_base lower)
+  ;;
+
+  (* Transitive closure under "appears (at spread position) in a bound": seed the
+     worklist with the input set and accumulate (the [mem] guard terminates on cycles).
+     A param reachable ONLY through another's bound is thereby pulled in, so the corner
+     machinery enumerates it before projecting the bound that mentions it. *)
+  let closure t ty_params =
     let rec aux worklist acc =
       match worklist with
       | [] -> acc
-      | next :: rest when Row_param.Set.mem next acc -> aux rest acc
+      | next :: rest when Ty_param.Set.mem next acc -> aux rest acc
       | next :: rest ->
-        let delta = row_params_in_bounds t next in
-        aux (delta @ rest) (Row_param.Set.add next acc)
+        let delta = type_params_in_bounds t next in
+        aux (delta @ rest) (Ty_param.Set.add next acc)
     in
-    aux [] row_params
+    aux (Ty_param.Set.elements ty_params) Ty_param.Set.empty
   ;;
 
-  let topo t row_params =
-    let deps row_param =
+  let topo t ty_params =
+    let deps ty_param =
       List.filter
-        ~f:(fun p -> Row_param.Set.mem p row_params)
-        (row_params_in_bounds t row_param)
+        ~f:(fun p -> Ty_param.Set.mem p ty_params)
+        (type_params_in_bounds t ty_param)
     in
-    let rec aux row_param order stack =
+    let rec aux ty_param order stack =
       if
-        List.exists ~f:(Row_param.equal row_param) order
-        || List.exists ~f:(Row_param.equal row_param) stack
+        List.exists ~f:(Ty_param.equal ty_param) order
+        || List.exists ~f:(Ty_param.equal ty_param) stack
       then order
       else (
         let order =
-          List.fold_left (deps row_param) ~init:order ~f:(fun order dep ->
-            aux dep order (row_param :: stack))
+          List.fold_left (deps ty_param) ~init:order ~f:(fun order dep ->
+            aux dep order (ty_param :: stack))
         in
-        if List.exists ~f:(Row_param.equal row_param) order
+        if List.exists ~f:(Ty_param.equal ty_param) order
         then order
-        else order @ [ row_param ])
+        else order @ [ ty_param ])
     in
-    Row_param.Set.fold (fun row_param acc -> aux row_param acc []) row_params []
-  ;;
-end
-
-module Row_var_env = struct
-  type bounds =
-    { upper : Row.t list
-    ; lower : Row.t list
-    }
-
-  type t = bounds Row_var.Map.t
-
-  let empty = Row_var.Map.empty
-  let find t (row_var : Row_var.t) = Row_var.Map.find row_var t
-  let find_opt t (row_var : Row_var.t) = Row_var.Map.find_opt row_var t
-  let equal = Row_var.equal
-  let get t (row_var : Row_var.t) = find t row_var
-  (* Option.value (Row_var.Map.find_opt row_var t) ~default:{ upper = []; lower = [] } *)
-
-  let uppers t (row_var : Row_var.t) = (get t row_var).upper
-  let lowers t (row_var : Row_var.t) = (get t row_var).lower
-
-  (* Append a bound to the variable's upper/lower list; report whether it was new. *)
-  let add_upper t row_var bound =
-    let b = get t row_var in
-    if List.mem bound ~set:b.upper
-    then t, false
-    else Row_var.Map.add row_var { b with upper = bound :: b.upper } t, true
-  ;;
-
-  let add_lower t row_var bound =
-    let b = get t row_var in
-    if List.mem bound ~set:b.lower
-    then t, false
-    else Row_var.Map.add row_var { b with lower = bound :: b.lower } t, true
+    Ty_param.Set.fold (fun ty_param acc -> aux ty_param acc []) ty_params []
   ;;
 end
 
@@ -121,20 +103,13 @@ module Ty_var_env = struct
 end
 
 type t =
-  { row_param : Row_param_env.t
-  ; row_var : Row_var_env.t
+  { ty_param : Ty_param_env.t
   ; ty_var : Ty_var_env.t
   ; next_ty_var : int (* counter for minting fresh type variables *)
-  ; next_row_var : int (* counter for minting fresh row variables *)
   }
 
 let empty =
-  { row_param = Row_param_env.empty
-  ; row_var = Row_var_env.empty
-  ; ty_var = Ty_var_env.empty
-  ; next_ty_var = 0
-  ; next_row_var = 0
-  }
+  { ty_param = Ty_param_env.empty; ty_var = Ty_var_env.empty; next_ty_var = 0 }
 ;;
 
 (* Mint a fresh variable: record it with empty bounds AND advance the counter, so every
@@ -148,38 +123,19 @@ let fresh_ty_var (t : t) =
     } )
 ;;
 
-let fresh_row_var (t : t) =
-  let v = t.next_row_var in
-  ( v
-  , { t with
-      next_row_var = v + 1
-    ; row_var = Row_var.Map.add v Row_var_env.{ upper = []; lower = [] } t.row_var
-    } )
-;;
-
 (* == Solving: a variable's current solution + recursive substitution =========
    The CURRENT solution of a flex variable is read ONLY from its bounds recorded in
    [env] — i.e. constraints that have already been DISCHARGED into the environment.
    We never read undischarged [Prop] atoms: those aren't known valid until their
    transitively-implied propositions are checked.  A variable with no recorded bound
-   therefore reads as unsolved — a row var resolves to the empty row (the merge
-   identity), a type var is left as itself — which is exactly the safe fallback.
+   therefore reads as unsolved — a type var is left at [Bottom], and a SPREAD'd type
+   var reads as the empty row (the merge identity, contributing nothing) — which is
+   exactly the safe fallback.
 
-   Bounds are resolveed before being combined, so [Row.meet]/[join] (and [Base.meet]/
-   [join]) only ever see ground rows/types.  N.B. termination relies on the bound
-   graph being acyclic (topologically eliminated before solving). *)
-let rec solve_row_var (env : t) (var : Row_var.t) : Row.t =
-  let Row_var_env.{ upper; lower } = Row_var_env.get env.row_var var in
-  match lower, upper with
-  | _ :: _, _ ->
-    (* lower-bounded (covariant or invariant): join of the lowers *)
-    List.fold_left lower ~init:Row.bot ~f:(fun acc r -> Row.join acc (resolve_row env r))
-  | [], _ :: _ ->
-    (* upper-bounded (contravariant): meet of the uppers *)
-    List.fold_left upper ~init:Row.top ~f:(fun acc r -> Row.meet acc (resolve_row env r))
-  | [], [] -> Row.empty
-
-and solve_ty_var (env : t) (var : Ty_var.t) : Base.t =
+   Bounds are resolved before being combined, so [Base.meet]/[join] only ever see
+   ground types.  N.B. termination relies on the bound graph being acyclic
+   (topologically eliminated before solving). *)
+let rec solve_ty_var (env : t) (var : Ty_var.t) : Base.t =
   let Ty_var_env.{ upper; lower } = Ty_var_env.get env.ty_var var in
   match lower, upper with
   | _ :: _, _ ->
@@ -191,7 +147,7 @@ and solve_ty_var (env : t) (var : Ty_var.t) : Base.t =
   | [], [] -> Base.bot
 
 (* Recursively substitute every flex variable by its current solution.  [except]
-   leaves one row variable untouched — the one currently being solved. *)
+   leaves one spread variable untouched — the one currently being solved. *)
 and resolve_row ?except (env : t) (r : Row.t) : Row.t =
   match r with
   | Row.Row_simple s -> Row.canon (Row.Row_simple (resolve_simple ?except env s))
@@ -200,15 +156,40 @@ and resolve_row ?except (env : t) (r : Row.t) : Row.t =
 
 and resolve_elem ?except (env : t) (e : Row.Splat_elem.t) : Row.Splat_elem.t list =
   match e with
-  | Row.Splat_elem.Simple s -> [ Row.Splat_elem.Simple (resolve_simple ?except env s) ]
-  | Row.Splat_elem.Rigid _ -> [ e ]
-  | Row.Splat_elem.Flex v ->
+  | Row.Splat_elem.Spread (Base.Flex v) ->
     (match except with
-     | Some keep when Row_var.equal v keep -> [ e ]
-     | _ ->
-       (match solve_row_var env v with
-        | Row.Row_simple s -> [ Row.Splat_elem.Simple s ]
-        | Row.Row_splat { elems } -> elems))
+     | Some keep when Ty_var.equal v keep -> [ e ]
+     | _ -> resolve_spread_var env v)
+  | Row.Splat_elem.Spread b ->
+    [ Row.Splat_elem.Spread (resolve_base ?except env b) ]
+
+and resolve_spread_var (env : t) (v : Ty_var.t) : Row.Splat_elem.t list =
+  (* A spread'd flex var resolves to its current solution as a ROW.  Combine its bound
+     SHAPES at the ROW level — [Row.join] of the lowers (covariant) / [Row.meet] of the
+     uppers (contravariant) — NOT via [Base.join]/[Base.meet] / [solve_ty_var]: base join
+     does not distribute into shapes, so it would yield an ill-formed
+     [Spread (Union (Shape, Shape))]; the row join is the principal single-row bound.  An
+     unbounded var is the EMPTY row (the merge identity, contributing nothing, NOT
+     bottom).  Mirrors the retired [solve_row_var]. *)
+  let Ty_var_env.{ upper; lower } = Ty_var_env.get env.ty_var v in
+  let as_row b =
+    match resolve_base env b with
+    | Base.Shape r -> r
+    | Base.Bottom -> Row.bot
+    | Base.Top | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
+      failwith "resolve_spread_var: spread variable bound is not a shape or bottom"
+  in
+  let row =
+    match lower, upper with
+    | [], [] -> Row.empty
+    | _ :: _, _ ->
+      List.fold_left lower ~init:Row.bot ~f:(fun acc b -> Row.join acc (as_row b))
+    | [], _ :: _ ->
+      List.fold_left upper ~init:Row.top ~f:(fun acc b -> Row.meet acc (as_row b))
+  in
+  match row with
+  | Row.Row_simple s -> [ Row.Splat_elem.simple s ]
+  | Row.Row_splat { elems } -> elems
 
 and resolve_simple ?except (env : t) (s : Row.Simple.t) : Row.Simple.t =
   Row.Simple.
@@ -221,7 +202,7 @@ and resolve_field ?except (env : t) (fd : Field_desc.t) : Field_desc.t =
 
 and resolve_base ?except (env : t) (b : Base.t) : Base.t =
   match b with
-  | Base.Top | Base.Bottom | Base.Prim _ -> b
+  | Base.Top | Base.Bottom | Base.Prim _ | Base.Rigid _ -> b
   | Base.Union (a, c) ->
     Base.union (resolve_base ?except env a) (resolve_base ?except env c)
   | Base.Shape r -> Base.shape (resolve_row ?except env r)

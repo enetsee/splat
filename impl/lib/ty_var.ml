@@ -2,6 +2,7 @@ open StdLabels
 
 type t = int
 
+let equal = Int.equal
 let pp ppf t = Fmt.(any "τ" ++ int) ppf t
 let to_string = Fmt.to_to_string pp
 let print = pp Format.std_formatter

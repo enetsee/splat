@@ -4,52 +4,96 @@ open Repr
 (* == Row helpers =========================================================== *)
 
 module Row_help = struct
-  (* Substitute every OTHER row variable (and every type variable) by its current
-     solution recorded in [env], leaving [row_var] (the one being solved) untouched.
-     An unsolved row var reads as the empty row (the merge identity), so until [env]
+  (* Substitute every OTHER spread variable (and every type variable) by its current
+     solution recorded in [env], leaving [ty_var] (the one being solved) untouched.
+     An unsolved spread var reads as the empty row (the merge identity), so until [env]
      is populated this matches the old empty substitution exactly. *)
-  let solve_all_except (elems : Row.Splat_elem.t list) (row_var : Row_var.t) env =
-    match Env.resolve_row ~except:row_var env (Row.splat elems) with
+  let solve_all_except (elems : Row.Splat_elem.t list) (ty_var : Ty_var.t) env =
+    match Env.resolve_row ~except:ty_var env (Row.splat elems) with
     | Row.Row_splat { elems } -> elems
-    | Row.Row_simple s -> [ Row.Splat_elem.Simple s ]
+    | Row.Row_simple s -> [ Row.Splat_elem.simple s ]
   ;;
 
-  (* Substitute EVERY row variable (and type variable) by its current solution. *)
+  (* Substitute EVERY spread variable (and type variable) by its current solution. *)
   let solve_all (row : Row.t) env : Row.t = Env.resolve_row env row
 
-  (* The [field_bounds] a row parameter at [label] under [fld_assignments] *)
+  (* The row a base bound denotes: a shape's row, or the bottom row for [Bottom].  A
+     type parameter's bounds are well-formed shapes / bottom, so anything else is an
+     invariant violation. *)
+  let row_of_base (b : Base.t) : Row.t =
+    match b with
+    | Base.Shape r -> r
+    | Base.Bottom -> Row.bot
+    | Base.Top | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
+      failwith "Row_help.row_of_base: type parameter bound is not a shape or bottom"
+  ;;
+
+  (* Labels a row of bare parameter spreads contributes NONE of via [Row.label_set] (a
+     [Spread (Rigid α)] has no inline labels) — yet a label that lives only in a
+     parameter's bound is still a real per-field obligation.  Collect those bound labels
+     so the subrow machinery actually visits them; otherwise the field is silently
+     skipped (an unsoundness).  Transitive: take the closure of the parameters under
+     "appears in a bound", so a label living only in a NESTED parameter's bound is found
+     too. *)
+  let bound_label_set (env : Env.t) (params : Ty_param.t list) : Label.Set.t =
+    let labels_of = function
+      | Base.Shape r -> Row.label_set r
+      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
+        Label.Set.empty
+    in
+    let all = Env.Ty_param_env.closure env.ty_param (Ty_param.Set.of_list params) in
+    Ty_param.Set.fold
+      (fun p acc ->
+         let Env.Ty_param_env.{ lower; upper } = Env.Ty_param_env.find p env.ty_param in
+         Label.Set.union acc (Label.Set.union (labels_of lower) (labels_of upper)))
+      all
+      Label.Set.empty
+  ;;
+
+  (* The full set of labels a splat subrow [sub <: super] must check: inline labels of
+     both rows PLUS the bound labels of every parameter they mention. *)
+  let subrow_label_set (env : Env.t) (sub : Row.t) (super : Row.t) : Label.Set.t =
+    let params = Row.spread_params sub @ Row.spread_params super in
+    Label.Set.union
+      (Label.Set.union (Row.label_set sub) (Row.label_set super))
+      (bound_label_set env params)
+  ;;
+
+  let subrow_labels (env : Env.t) (sub : Row.t) (super : Row.t) : Label.t option list =
+    None :: List.map ~f:Option.some (Label.Set.elements (subrow_label_set env sub super))
+  ;;
+
+  (* The [field_bounds] of a type parameter at [label] under [fld_assignment] *)
   let field_bounds
-        (row_param : Row_param.t)
+        (ty_param : Ty_param.t)
         (label : Label.t option)
-        (fld_assignment : Field_desc.t Row_param.Map.t)
+        (fld_assignment : Field_desc.t Ty_param.Map.t)
         (env : Env.t)
     =
-    let Env.Row_param_env.{ lower; upper } =
-      Env.Row_param_env.find row_param env.row_param
-    in
-    let row_lower = Row.proj lower label fld_assignment
-    and row_upper = Row.proj upper label fld_assignment in
+    let Env.Ty_param_env.{ lower; upper } = Env.Ty_param_env.find ty_param env.ty_param in
+    let row_lower = Row.proj (row_of_base lower) label fld_assignment
+    and row_upper = Row.proj (row_of_base upper) label fld_assignment in
     row_lower, row_upper
   ;;
 
   let corner_assignments
-        (row_params_topo : Row_param.t list)
+        (ty_params_topo : Ty_param.t list)
         (lbl : Label.t option)
         (env : Env.t)
     =
-    let rec aux row_params fld_assignment =
-      match row_params with
+    let rec aux ty_params fld_assignment =
+      match ty_params with
       | [] -> [ fld_assignment ]
-      | row_param :: row_params ->
+      | ty_param :: ty_params ->
         let corners =
-          let lower, upper = field_bounds row_param lbl fld_assignment env in
+          let lower, upper = field_bounds ty_param lbl fld_assignment env in
           Field_desc.corners ~lower ~upper
         in
         List.concat_map corners ~f:(fun fld_desc ->
-          let fld_assignment = Row_param.Map.add row_param fld_desc fld_assignment in
-          aux row_params fld_assignment)
+          let fld_assignment = Ty_param.Map.add ty_param fld_desc fld_assignment in
+          aux ty_params fld_assignment)
     in
-    aux row_params_topo Row_param.Map.empty
+    aux ty_params_topo Ty_param.Map.empty
   ;;
 
   type masking =
@@ -57,13 +101,13 @@ module Row_help = struct
     | Unmasked
     | Unknown
 
-  (** At a given [label] and [fld_assignment], within a given [row] we can 
-      determine a [row_param] is: 
-      - [Masked] (cannot contribute to field requiredness or type) if at 
-        any row parameter to it's right that label must appear as [Req] i.e. is
+  (** At a given [label] and [fld_assignment], within a given [row] we can
+      determine a [ty_param] is:
+      - [Masked] (cannot contribute to field requiredness or type) if at
+        any type parameter to it's right that label must appear as [Req] i.e. is
         [Req] in the upper bound
       - [Unmasked] (must contribute to field requiredness and type) if at
-        all row parameters to it's right that lavelmust appear as [Opt] i.e. is
+        all type parameters to it's right that lavelmust appear as [Opt] i.e. is
         [Opt] in the lower bound
       - [Unknown] (may contribute to field requiredness or type) if neither of
         the previous conditions hold
@@ -71,44 +115,36 @@ module Row_help = struct
   let masking_of_splat
         Row.Splat.{ elems }
         (label : Label.t option)
-        (row_param : Row_param.t)
-        (fld_assignment : Field_desc.t Row_param.Map.t)
+        (ty_param : Ty_param.t)
+        (fld_assignment : Field_desc.t Ty_param.Map.t)
         (env : Env.t)
     : masking
     =
     let rec aux rev_elems acc =
       match rev_elems with
       | [] ->
-        (* The row parameter doesn't occur in this row so another condition
-           will already apply. To be safe, return the most pessimistic answer *)
+        (* The target parameter doesn't occur in this row, so another condition already
+           applies; return the most pessimistic answer to be safe. *)
         Unknown
-      | Row.Splat_elem.Rigid r :: _ when Row_param.equal row_param r ->
-        (* We reached the target row parameter without encountering a masking
-           row paramter so it must be unmasked or unknown which we have 
-           accumulated in [acc]*)
+      | Row.Splat_elem.Spread (Base.Rigid r) :: _ when Ty_param.equal ty_param r ->
+        (* Reached the target without a masking parameter to its right, so it is unmasked
+           or unknown — whichever we accumulated in [acc]. *)
         acc
-      | Rigid r :: rest ->
-        let lower, upper = field_bounds row_param label fld_assignment env in
+      | Row.Splat_elem.Spread (Base.Rigid r) :: rest ->
+        (* Whether the RIGHTWARD parameter [r] masks our target [ty_param] is decided by
+           [r]'s OWN bounds at this label — not the target's. *)
+        let lower, upper = field_bounds r label fld_assignment env in
         if Field_desc.is_req upper
-        then
-          (* Given well-formed bounds, if the _upper_ bound is [Req]  the
-             the field will always occur as required in this row parameter 
-             and therefore mask our target row parameter *)
+        then (* [r]'s upper bound is [Req] ⇒ [r] always supplies the field ⇒ masks us *)
           Masked
         else if Field_desc.is_req lower
-        then
-          (* Given well-formed bounds, if the _lower_ bound is [Req] but the
-             upper isn't then we don't know whether the target row param is 
-             masked or not *)
+        then (* [r]'s lower [Req] but upper [Opt] ⇒ we cannot tell whether it masks us *)
           aux rest Unknown
-        else
-          (* Both upper and lower bound occur as [Opt] so if all other row
-             parameters do too then our target row parameter is unmasked *)
+        else (* [r] is [Opt] at both bounds ⇒ it does not mask; keep the accumulator *)
           aux rest acc
       | _ :: rest ->
-        (* This analysis is only performed on 'live' row parameters, i.e. those 
-          which occur to the right of all known fields with requiredness [Req]
-          so we already know that the simple row is always [Opt] at this label *)
+        (* Only 'live' parameters reach here, so any simple row is already [Opt] at this
+           label and cannot mask the target. *)
         aux rest acc
     in
     aux (List.rev elems) Unmasked
@@ -117,15 +153,14 @@ module Row_help = struct
   let masking_of
         (row : Row.t)
         (label : Label.t option)
-        (row_param : Row_param.t)
-        (fld_assignment : Field_desc.t Row_param.Map.t)
+        (ty_param : Ty_param.t)
+        (fld_assignment : Field_desc.t Ty_param.Map.t)
         (env : Env.t)
     =
     match row with
-    | Row.Row_splat splat -> masking_of_splat splat label row_param fld_assignment env
+    | Row.Row_splat splat -> masking_of_splat splat label ty_param fld_assignment env
     | Row.Row_simple _ ->
-      (* The row parameter cannot occur in a simple row so another condition
-       will already apply. To be safe, return the most pessimistic answer *)
+      (* A parameter cannot occur in a simple row, so another condition applies. *)
       Unknown
   ;;
 end
@@ -135,7 +170,8 @@ let rec subtype_base ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * P
   (* Order matters.  ⊥-sub / ⊤-super first; then a sub-union (conjunctive, always
      exact); then RECORD any flex variable (a flex SUB against a union is a single
      upper bound, NOT a split — splitting would be incomplete); then distribute a
-     super-union; only then the eager ground rejections (⊤-sub, ⊥-super). *)
+     super-union; then the rigid F-sub rule; only then the eager ground rejections
+     (⊤-sub, ⊥-super). *)
   match sub, super with
   (* -- Bottom sub -- *)
   | Bottom, _ -> env, Prop.valid
@@ -152,6 +188,19 @@ let rec subtype_base ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * P
     let env, prop1 = subtype_base ~sub ~super:super1 env in
     let env, prop2 = subtype_base ~sub ~super:super2 env in
     env, Prop.disj prop1 prop2
+  (* -- Rigid type parameters (F-sub) --
+     Reflexivity short-circuits; otherwise reduce EITHER side through its bound.
+     [Rigid a <: T] holds when [a]'s upper bound does (a <: upper <: T); [T <: Rigid b]
+     when [T <: lower <: b].  A distinct [Rigid a <: Rigid b] chains both, reducing to
+     [upper(a) <: lower(b)].  A missing parameter is an invariant violation ([find]
+     raises). *)
+  | Rigid a, Rigid b when Ty_param.equal a b -> env, Prop.valid
+  | Rigid a, _ ->
+    let Env.Ty_param_env.{ upper; _ } = Env.Ty_param_env.find a env.ty_param in
+    subtype_base ~sub:upper ~super env
+  | _, Rigid b ->
+    let Env.Ty_param_env.{ lower; _ } = Env.Ty_param_env.find b env.ty_param in
+    subtype_base ~sub ~super:lower env
   (* -- Bottom super -- *)
   | (Prim _ | Shape _ | Top), Bottom ->
     let fail = Prop.(is_subtype_base ~sub ~super) in
@@ -179,22 +228,23 @@ and subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
   (* -- Simple rows --------------------------------------------------------- *)
   | Row.Row_simple sub, Row.Row_simple super -> subrow_simple ~sub ~super env
   | Row_simple _, Row_splat _ | Row_splat _, Row_simple _ | Row_splat _, Row_splat _ ->
-    let sub_row_vars = Row.topo_row_vars sub
-    and super_row_vars = Row.topo_row_vars super in
-    let sub_has_row_var = not (List.is_empty sub_row_vars)
-    and super_has_row_var = not (List.is_empty super_row_vars) in
-    if sub_has_row_var && super_has_row_var
-    then subrow_infer_sub_super ~sub ~sub_row_vars ~super ~super_row_vars env
-    else if sub_has_row_var
-    then subrow_infer_sub ~sub sub_row_vars ~super env
-    else if super_has_row_var
-    then subrow_infer_super ~sub ~super super_row_vars env
+    let sub_spread_vars = Row.topo_spread_vars sub
+    and super_spread_vars = Row.topo_spread_vars super in
+    let sub_has_spread_var = not (List.is_empty sub_spread_vars)
+    and super_has_spread_var = not (List.is_empty super_spread_vars) in
+    if sub_has_spread_var && super_has_spread_var
+    then (
+      subrow_infer_sub_super ~sub ~sub_spread_vars ~super ~super_spread_vars env)
+    else if sub_has_spread_var
+    then subrow_infer_sub ~sub sub_spread_vars ~super env
+    else if super_has_spread_var
+    then subrow_infer_super ~sub ~super super_spread_vars env
     else subrow_splat ~sub ~super env
 
 (* == Rows splats =========================================================== *)
 
-(** Subrow proposition with splats on one or both sides. Decompose into 
-    per-field sub-field propositions. See [subrow_splat_at] for the gory 
+(** Subrow proposition with splats on one or both sides. Decompose into
+    per-field sub-field propositions. See [subrow_splat_at] for the gory
     details *)
 and subrow_splat ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
   let rec loop labels ~acc ~failures env =
@@ -207,109 +257,102 @@ and subrow_splat ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t 
       let acc = prop :: acc in
       loop labels ~acc ~failures env
   in
-  let labels =
-    None
-    :: (List.map ~f:Option.some
-        @@ Label.Set.elements
-        @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
-  in
+  let labels = Row_help.subrow_labels env sub super in
   loop labels ~acc:[] ~failures:[] env
 
-(** This is the tricky case: we can't just take row parameters to their bounds  
-    since they can co-occur or be dependent on one another in both sub- and 
+(** This is the tricky case: we can't just take type parameters to their bounds
+    since they can co-occur or be dependent on one another in both sub- and
     super-row. In the general case we have to show that the proposition holds
-    for simultaneous assignments across all row parameters with each row 
+    for simultaneous assignments across all type parameters with each type
     parameter having up to 4 extremal assignements, 2 for each lattice in the
-    product. This is co-assignment exponential in the number or row parameters 
+    product. This is co-assignment exponential in the number or type parameters
     but there are a few things in our favor:
 
-    1) There aren't generally many row parameters and the bad cases will usually
-      be minimized under the 'sole splat' condition 
+    1) There aren't generally many type parameters and the bad cases will usually
+      be minimized under the 'sole splat' condition
 
-    2) We don't have to consider _all_ row parameters, only those which are
+    2) We don't have to consider _all_ type parameters, only those which are
       'live' at the current label i.e. only those which occur to the right
       of any [Req] field in a simple row. Those that are to the left of such
       a field in both rows cannot participate in its type
 
-    3) For 'live' row parameters which are 'free', we can often do better than 
+    3) For 'live' type parameters which are 'free', we can often do better than
       the 4 extremal assignments. Here 'free' means that it doesn't occur in
-      the bounds of any other live row parameter and therefore it's assignment
-      doesn't affect the assignement of any other row parameter. We can consider
-      only one assignment for these row parameters in the following cases:
+      the bounds of any other live type parameter and therefore it's assignment
+      doesn't affect the assignement of any other type parameter. We can consider
+      only one assignment for these type parameters in the following cases:
 
-      i)  If a free row parameter occurs in only the sub- or super-row then
+      i)  If a free type parameter occurs in only the sub- or super-row then
           we only need to consider its upper- or lower-bound assignment.
 
-      ii) If a free row parameter occurs in both sub- and super-rows but will
-          always be masked by the assignement of another row parameter to its
+      ii) If a free type parameter occurs in both sub- and super-rows but will
+          always be masked by the assignement of another type parameter to its
           right in the sub-row then it cannot contribute to the sub-row, only
           the super-row, so we need only consider its lower-bound assignment
-          (the assignment that minimises the super-row, i.e. the hardest case 
+          (the assignment that minimises the super-row, i.e. the hardest case
           for `sub <: super`)
 
-      iii) If a free row parameter occurs in both sub- and super-rows but will
-          always be masked by the assignement of another row parameter to its
+      iii) If a free type parameter occurs in both sub- and super-rows but will
+          always be masked by the assignement of another type parameter to its
           right in the super-row then it cannot contribute to the super-row, only
           the sub-row, so we need only consider its upper-bound assignment
           (the assignment that maximizes the sub-row, i.e. the hardest case for
           `sub <: super`)
 
-      iv) If a free row parameter occurs in both sub- and super-rows, will
+      iv) If a free type parameter occurs in both sub- and super-rows, will
         always have requiredness [Opt] in its assignment and can never be masked
-        by any row parameter to its right (i.e. all assignments of rightward
-        row parameters will have requiredness [Opt]) then we need only consider
+        by any type parameter to its right (i.e. all assignments of rightward
+        type parameters will have requiredness [Opt]) then we need only consider
         its lower-bound assignment. This is because in this case we known
         that the fields requiredness doesn't enter into the subfield decision,
         only it's type. At this point after the other conditions are applied
-        we will have a subtype proposition of the form  
+        we will have a subtype proposition of the form
         ```
         (U | t) <: (V | t)
         ```
-        where `U` and `V` are the types of all other fields contributing 
+        where `U` and `V` are the types of all other fields contributing
         to the merged field type and `t` is the type of the field in question.
         Because our field is free, we can pick a single assignment but it
         has to be the lower-bound i.e. the type that increases the right
-        hand side of the inequality the least. 
-          
+        hand side of the inequality the least.
+
 *)
 and subrow_splat_at label ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
-  (* At a given label, only these row parameters occuring to the right of a [Req] 
+  (* At a given label, only these type parameters occuring to the right of a [Req]
   field can impact the subfield decision so can restrict the enumeration to
   just those. *)
-  let live_sub = Row_param.Set.of_list (Row.live_row_params_at sub label)
-  and live_super = Row_param.Set.of_list (Row.live_row_params_at super label) in
-  (* Topologically sort the row parameters so that later parameters only depend 
+  let live_sub = Ty_param.Set.of_list (Row.live_spread_at sub label)
+  and live_super = Ty_param.Set.of_list (Row.live_spread_at super label) in
+  (* Topologically sort the type parameters so that later parameters only depend
      on earlier ones for which we have an assignment (see [loop_params], below) *)
-  let row_params_topo =
+  let ty_params_topo =
     let live =
-      Env.Row_param_env.closure env.row_param (Row_param.Set.union live_sub live_super)
+      Env.Ty_param_env.closure env.ty_param (Ty_param.Set.union live_sub live_super)
     in
-    Env.Row_param_env.topo env.row_param live
+    Env.Ty_param_env.topo env.ty_param live
   in
-  (* Those row parameters which appear in the bounds of another row parameter
+  (* Those type parameters which appear in the bounds of another type parameter
      are depended on by those parameters for their assignments *)
-  let depended_on : Row_param.Set.t =
-    List.fold_left row_params_topo ~init:Row_param.Set.empty ~f:(fun acc row_param ->
-      let delta = Env.Row_param_env.row_params_in_bounds env.row_param row_param in
-      Row_param.Set.(union acc @@ of_list delta))
+  let depended_on : Ty_param.Set.t =
+    List.fold_left ty_params_topo ~init:Ty_param.Set.empty ~f:(fun acc ty_param ->
+      let delta = Env.Ty_param_env.type_params_in_bounds env.ty_param ty_param in
+      Ty_param.Set.(union acc @@ of_list delta))
   in
-  (* Apply conditions i-iv (above) to minimize the number of assignments we need 
-     to check per row parameter *)
-  let corners_for row_param fld_assignment =
-    let lower, upper = Row_help.field_bounds row_param label fld_assignment env in
-    let is_free = not (Row_param.Set.mem row_param depended_on)
-    and in_sub = Row_param.Set.mem row_param live_sub
-    and in_super = Row_param.Set.mem row_param live_super in
+  (* Apply conditions i-iv (above) to minimize the number of assignments we need
+     to check per type parameter *)
+  let corners_for ty_param fld_assignment =
+    let lower, upper = Row_help.field_bounds ty_param label fld_assignment env in
+    let is_free = not (Ty_param.Set.mem ty_param depended_on)
+    and in_sub = Ty_param.Set.mem ty_param live_sub
+    and in_super = Ty_param.Set.mem ty_param live_super in
     if is_free && in_sub && not in_super
     then [ upper ]
     else if is_free && (not in_sub) && in_super
     then [ lower ]
     else if is_free && in_sub && in_super
     then (
-      let masking_sub = Row_help.(masking_of sub label row_param fld_assignment env)
-      and masking_super =
-        Row_help.(masking_of super label row_param fld_assignment env)
-      in
+      let masking_sub = Row_help.(masking_of sub label ty_param fld_assignment env)
+      and masking_super = Row_help.(masking_of super label ty_param fld_assignment env) in
       match masking_sub, masking_super with
       | Masked, _ -> [ lower ]
       | _, Masked -> [ upper ]
@@ -317,17 +360,17 @@ and subrow_splat_at label ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t 
       | _ -> Field_desc.corners ~lower ~upper)
     else Field_desc.corners ~lower ~upper
   in
-  (* Loop over the row parameters in topological order; given the field assignments 
+  (* Loop over the type parameters in topological order; given the field assignments
      it depends on, loop over each assignment and ensure the subfield proposition
      holds at each one *)
-  let rec loop_params row_params fld_assignment env =
-    match row_params with
-    | row_param :: row_params ->
-      let assignments = corners_for row_param fld_assignment in
+  let rec loop_params ty_params fld_assignment env =
+    match ty_params with
+    | ty_param :: ty_params ->
+      let assignments = corners_for ty_param fld_assignment in
       loop_assignments
-        row_param
+        ty_param
         assignments
-        row_params
+        ty_params
         fld_assignment
         ~acc:[]
         ~failures:[]
@@ -338,57 +381,57 @@ and subrow_splat_at label ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t 
       let sub = Row.proj sub label fld_assignment
       and super = Row.proj super label fld_assignment in
       subfield label ~sub ~super env
-  and loop_assignments row_param assigments row_params fld_assignment ~acc ~failures env =
+  and loop_assignments ty_param assigments ty_params fld_assignment ~acc ~failures env =
     match assigments with
     | [] when List.is_empty failures -> env, Prop.conjs acc
     | [] -> env, Prop.invalids failures
     | assigment :: assigments ->
       let env, prop =
-        let fld_assignment = Row_param.Map.add row_param assigment fld_assignment in
-        loop_params row_params fld_assignment env
+        let fld_assignment = Ty_param.Map.add ty_param assigment fld_assignment in
+        loop_params ty_params fld_assignment env
       in
       let failures = if Prop.is_invalid prop then prop :: failures else failures in
       let acc = prop :: acc in
-      loop_assignments row_param assigments row_params fld_assignment ~acc ~failures env
+      loop_assignments ty_param assigments ty_params fld_assignment ~acc ~failures env
   in
-  loop_params row_params_topo Row_param.Map.empty env
+  loop_params ty_params_topo Ty_param.Map.empty env
 
-(* == Rows with row variables =============================================== *)
+(* == Rows with spread variables ============================================ *)
 
-(* -- Row variables in sub-row only ----------------------------------------- *)
+(* -- Spread variables in sub-row only -------------------------------------- *)
 
 and subrow_infer_sub
       ~(sub : Row.t)
-      (sub_row_vars : Row_var.t list)
+      (sub_spread_vars : Ty_var.t list)
       ~(super : Row.t)
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let rec loop row_vars ~acc ~failures env =
-    match row_vars with
+  let rec loop spread_vars ~acc ~failures env =
+    match spread_vars with
     | [] when List.is_empty failures -> env, Prop.conjs acc
     | [] -> env, Prop.invalids failures
-    | row_var :: row_vars ->
-      (match Row.partition_at_var sub row_var with
+    | spread_var :: spread_vars ->
+      (match Row.partition_at_var sub spread_var with
        | None ->
-         (* shouldn't happen: [row_var] came from [sub] *)
-         loop row_vars ~acc ~failures env
+         (* shouldn't happen: [spread_var] came from [sub] *)
+         loop spread_vars ~acc ~failures env
        | Some (pre, post) ->
-         let pre = Row_help.solve_all_except pre row_var env in
-         let post = Row_help.solve_all_except post row_var env in
+         let pre = Row_help.solve_all_except pre spread_var env in
+         let post = Row_help.solve_all_except post spread_var env in
          let sub_pre = Row.(canon @@ splat pre)
          and sub_post = Row.(canon @@ splat post) in
          let env, prop =
-           subrow_infer_sub_part row_var ~sub_pre ~sub_post ~sub ~super env
+           subrow_infer_sub_part spread_var ~sub_pre ~sub_post ~sub ~super env
          in
          let failures = if Prop.is_invalid prop then prop :: failures else failures in
          let acc = prop :: acc in
-         loop row_vars ~acc ~failures env)
+         loop spread_vars ~acc ~failures env)
   in
-  loop sub_row_vars ~acc:[] ~failures:[] env
+  loop sub_spread_vars ~acc:[] ~failures:[] env
 
 and subrow_infer_sub_part
-      row_var
+      spread_var
       ~(sub_pre : Row.t)
       ~(sub_post : Row.t)
       ~(sub : Row.t)
@@ -396,12 +439,7 @@ and subrow_infer_sub_part
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let labels =
-    None
-    :: (List.map ~f:Option.some
-        @@ Label.Set.elements
-        @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
-  in
+  let labels = Row_help.subrow_labels env sub super in
   let env, known, unknown, props =
     List.fold_left
       labels
@@ -417,20 +455,22 @@ and subrow_infer_sub_part
         in
         env, known, unknown, prop :: props)
   in
-  (* The single residual constraint: ?ρ <: { the per-label fields }. *)
+  (* The single residual constraint: ?ρ <: shape({ the per-label fields }). *)
   let bound = Row.Row_simple { known; unknown } in
-  let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
-  env, Prop.conjs (Prop.(is_subrow ~sub:row_var_row ~super:bound) :: props)
+  ( env
+  , Prop.conjs
+      (Prop.is_subtype_base ~sub:(Base.flex spread_var) ~super:(Base.shape bound) :: props)
+  )
 
-(** [subrow_infer_sub_part] at a single [label]: 
+(** [subrow_infer_sub_part] at a single [label]:
     - If  [sub_post] requires the field at every assignment it overwrites any
-      row  variable, which is then free here so we give an upper bound of
+      spread variable, which is then free here so we give an upper bound of
       the the top-field descriptor and just check the [sub_post <: super] under
       each assignment
 
-    - Otherwise the row variables contributes to the labels field descriptor; 
+    - Otherwise the spread variable contributes to the labels field descriptor;
       its requiredness is [Opt] unless it occurs as [Req] in the super-row
-      and there is no [Req] in [sub_pre]. In this case we construct the 
+      and there is no [Req] in [sub_pre]. In this case we construct the
       resulting union and check against super *)
 and subrow_infer_sub_part_at
       label
@@ -441,18 +481,17 @@ and subrow_infer_sub_part_at
       (env : Env.t)
   : Env.t * Field_desc.t * Prop.t
   =
-  (* 'live' row parameters at this label in topological order *)
-  let row_params_topo =
+  (* 'live' type parameters at this label in topological order *)
+  let ty_params_topo =
     let live =
-      Row_param.Set.of_list
-        (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
+      Ty_param.Set.of_list (Row.live_spread_at sub label @ Row.live_spread_at super label)
     in
-    Env.Row_param_env.(topo env.row_param (closure env.row_param live))
+    Env.Ty_param_env.(topo env.ty_param (closure env.ty_param live))
   in
   (* We need all assignments during inference *)
-  let assignments = Row_help.corner_assignments row_params_topo label env in
-  (* per assignment: 
-     - is the row variable masked by a [Req] in the row to  its right, [sub_post]?
+  let assignments = Row_help.corner_assignments ty_params_topo label env in
+  (* per assignment:
+     - is the spread variable masked by a [Req] in the row to its right, [sub_post]?
      - the field descriptor in the super-row
      - the field assignment *)
   let info =
@@ -461,11 +500,11 @@ and subrow_infer_sub_part_at
       and fd_super = Row.proj super label fld_assignment in
       Field_desc.is_req fd_post, fd_super, fld_assignment)
   in
-  (* Those assignments where the row variable is not masked *)
+  (* Those assignments where the spread variable is not masked *)
   let live = List.filter info ~f:(fun (masked, _, _) -> not masked) in
   match live with
   | [] ->
-    (* the row variable is overwritten by post everywhere so the upper bound
+    (* the spread variable is overwritten by post everywhere so the upper bound
        is top *)
     let env, props =
       List.fold_left
@@ -478,17 +517,17 @@ and subrow_infer_sub_part_at
     in
     env, Field_desc.top, Prop.conjs props
   | _ ->
-    (* If the field occurs with requiredness [Req] in the super-row, the 
+    (* If the field occurs with requiredness [Req] in the super-row, the
        field isn't masked and it doesn't occur in the row to the left at [Req]
-       then this row variable MUST be at [Req]*)
+       then this spread variable MUST be at [Req]*)
     let is_req =
       List.exists live ~f:(fun (_, fd_super, fld_assignement) ->
         let fd_sub_pre = Row.proj sub_pre label fld_assignement in
-        (* Force the row variable to [Req] if either:
+        (* Force the spread variable to [Req] if either:
            - the field is [Req] in super and [Opt] (absent-supplying) in sub_pre, so
-             only the row variable can supply the requiredness; or
-           - sub_pre's TYPE does not fit super: then the row variable must be [Req] to
-             MASK the offending sub_pre (a [Req] field overwrites everything to its
+             only the spread variable can supply the requiredness; or
+           - sub_pre's TYPE does not fit super: then the spread variable must be [Req]
+             to MASK the offending sub_pre (a [Req] field overwrites everything to its
              left).  Without this, the [Opt] branch keeps sub_pre's type in the merged
              union and the (satisfiable) field is over-rejected.
            Mirrors the [must_req] disjunction of scratch [construct_upper]. *)
@@ -496,7 +535,7 @@ and subrow_infer_sub_part_at
         || Prop.is_invalid
              (snd (subtype_base ~sub:fd_sub_pre.base ~super:fd_super.base env)))
     in
-    (* Since the row variable is live under some assignements we generate a 
+    (* Since the spread variable is live under some assignements we generate a
        fresh type variable and accumulate constraints *)
     let ty_var, env = Env.fresh_ty_var env in
     let base_sub = Base.flex ty_var in
@@ -512,7 +551,7 @@ and subrow_infer_sub_part_at
             env, prop :: props)
           else (
             (* The merged sub field's type at this assignment is the union of its
-             contributors — ?t and sub_post, plus sub_pre UNLESS ?ρ is [Req] 
+             contributors — ?t and sub_post, plus sub_pre UNLESS ?ρ is [Req]
              (then it masks sub_pre). *)
             let sub_base =
               let fld_post = Row.proj sub_post label fld_assignement in
@@ -533,39 +572,39 @@ and subrow_infer_sub_part_at
     in
     env, field, Prop.conjs props
 
-(* -- Row variables in super-row only --------------------------------------- *)
+(* -- Spread variables in super-row only ------------------------------------ *)
 and subrow_infer_super
       ~(sub : Row.t)
       ~(super : Row.t)
-      (super_row_vars : Row_var.t list)
+      (super_spread_vars : Ty_var.t list)
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let rec loop row_vars ~acc ~failures env =
-    match row_vars with
+  let rec loop spread_vars ~acc ~failures env =
+    match spread_vars with
     | [] when List.is_empty failures -> env, Prop.conjs acc
     | [] -> env, Prop.invalids failures
-    | row_var :: row_vars ->
-      (match Row.partition_at_var super row_var with
+    | spread_var :: spread_vars ->
+      (match Row.partition_at_var super spread_var with
        | None ->
-         (* shouldn't happen: [row_var] came from [super] *)
-         loop row_vars ~acc ~failures env
+         (* shouldn't happen: [spread_var] came from [super] *)
+         loop spread_vars ~acc ~failures env
        | Some (pre, post) ->
-         let pre = Row_help.solve_all_except pre row_var env in
-         let post = Row_help.solve_all_except post row_var env in
+         let pre = Row_help.solve_all_except pre spread_var env in
+         let post = Row_help.solve_all_except post spread_var env in
          let super_pre = Row.(canon @@ splat pre)
          and super_post = Row.(canon @@ splat post) in
          let env, prop =
-           subrow_infer_super_part row_var ~super_pre ~super_post ~super ~sub env
+           subrow_infer_super_part spread_var ~super_pre ~super_post ~super ~sub env
          in
          let acc = prop :: acc
          and failures = if Prop.is_invalid prop then prop :: failures else failures in
-         loop row_vars ~acc ~failures env)
+         loop spread_vars ~acc ~failures env)
   in
-  loop super_row_vars ~acc:[] ~failures:[] env
+  loop super_spread_vars ~acc:[] ~failures:[] env
 
 and subrow_infer_super_part
-      row_var
+      spread_var
       ~(super_pre : Row.t)
       ~(super_post : Row.t)
       ~(super : Row.t)
@@ -573,12 +612,7 @@ and subrow_infer_super_part
       (env : Env.t)
   : Env.t * Prop.t
   =
-  let labels =
-    None
-    :: (List.map ~f:Option.some
-        @@ Label.Set.elements
-        @@ Label.Set.union (Row.label_set sub) (Row.label_set super))
-  in
+  let labels = Row_help.subrow_labels env sub super in
   let env, known, unknown, props =
     List.fold_left
       labels
@@ -594,26 +628,28 @@ and subrow_infer_super_part
         in
         env, known, unknown, prop :: props)
   in
-  (* The single residual constraint: { the per-label fields } <: ?ρ. *)
+  (* The single residual constraint: shape({ the per-label fields }) <: ?ρ. *)
   let bound = Row.Row_simple { known; unknown } in
-  let row_var_row = Row.splat [ Row.Splat_elem.flex row_var ] in
-  env, Prop.conjs (Prop.(is_subrow ~sub:bound ~super:row_var_row) :: props)
+  ( env
+  , Prop.conjs
+      (Prop.is_subtype_base ~sub:(Base.shape bound) ~super:(Base.flex spread_var) :: props)
+  )
 
 (** [subrow_infer_super_part] at a single [label]
 
-    - If super_post requires the field at every assigment it overwrites the 
-      row variable, which is then free here — its field is the empty field and 
+    - If super_post requires the field at every assigment it overwrites the
+      spread variable, which is then free here — its field is the empty field and
       we emit only [sub <: super_post].
 
-    - Otherwise the row variable contributes: its requiredness mirrors the sub
+    - Otherwise the spread variable contributes: its requiredness mirrors the sub
       row:
-      — [Opt] if some live sub row is [Opt] (the merge must then stay [Opt]), 
-      - else [Req] (the bottom requiredness).  
-      
-      Its type is a fresh ty var and we assert sub.ty <: the merged union 
-      (the fresh var and post, plus pre unless the row var is Req).  
-      
-      A sub field that is [Opt] while super pre is [Req] is unsatisfiable since 
+      — [Opt] if some live sub row is [Opt] (the merge must then stay [Opt]),
+      - else [Req] (the bottom requiredness).
+
+      Its type is a fresh ty var and we assert sub.ty <: the merged union
+      (the fresh var and post, plus pre unless the spread var is Req).
+
+      A sub field that is [Opt] while super pre is [Req] is unsatisfiable since
       the merge is forced [Req] and [Opt] </:_req [Req]. *)
 and subrow_infer_super_part_at
       label
@@ -624,18 +660,17 @@ and subrow_infer_super_part_at
       (env : Env.t)
   : Env.t * Field_desc.t * Prop.t
   =
-  (* 'live' row parameters at this label in topological order *)
-  let row_params_topo =
+  (* 'live' type parameters at this label in topological order *)
+  let ty_params_topo =
     let live =
-      Row_param.Set.of_list
-        (Row.live_row_params_at sub label @ Row.live_row_params_at super label)
+      Ty_param.Set.of_list (Row.live_spread_at sub label @ Row.live_spread_at super label)
     in
-    Env.Row_param_env.(topo env.row_param (closure env.row_param live))
+    Env.Ty_param_env.(topo env.ty_param (closure env.ty_param live))
   in
   (* We need all assignments during inference *)
-  let assignments = Row_help.corner_assignments row_params_topo label env in
+  let assignments = Row_help.corner_assignments ty_params_topo label env in
   (* per assignment:
-     - is the row variable masked by a [Req] in the row to its right, [super_post]?
+     - is the spread variable masked by a [Req] in the row to its right, [super_post]?
      - the field descriptor in the sub-row (the counterpart [cf])
      - the field assignment *)
   let info =
@@ -644,11 +679,11 @@ and subrow_infer_super_part_at
       and fd_sub = Row.proj sub label fld_assignment in
       Field_desc.is_req fd_post, fd_sub, fld_assignment)
   in
-  (* Those assignments where the row variable is not masked *)
+  (* Those assignments where the spread variable is not masked *)
   let live = List.filter info ~f:(fun (masked, _, _) -> not masked) in
   match live with
   | [] ->
-    (* the row variable is overwritten by post everywhere so the lower bound is the
+    (* the spread variable is overwritten by post everywhere so the lower bound is the
        empty field; emit the ground checks cf <: post. *)
     let env, props =
       List.fold_left info ~init:(env, []) ~f:(fun (env, props) (_, sub, fld_assignment) ->
@@ -659,11 +694,11 @@ and subrow_infer_super_part_at
     in
     env, Field_desc.bot, Prop.conjs props
   | _ ->
-    (* If fd_sub occurs with requiredness [Opt] at some live assignment, the 
-       merge must stay [Opt], so this row variable is [Opt]; otherwise it is 
+    (* If fd_sub occurs with requiredness [Opt] at some live assignment, the
+       merge must stay [Opt], so this spread variable is [Opt]; otherwise it is
        [Req] (requiredness botto). *)
     let is_opt = List.exists live ~f:(fun (_, fd_sub, _) -> Field_desc.is_opt fd_sub) in
-    (* Since the row variable is live under some assignements we generate a fresh
+    (* Since the spread variable is live under some assignements we generate a fresh
        type variable and accumulate constraints *)
     let ty_var, env = Env.fresh_ty_var env in
     let base_super = Base.flex ty_var in
@@ -686,12 +721,13 @@ and subrow_infer_super_part_at
             Field_desc.is_opt fd_sub
             && Field_desc.is_req (Row.proj super_pre label fld_assignment)
           then (* Opt </:_req Req *)
-            (
-            let fail = Prop.(is_subrow ~sub ~super) in
-            env, Prop.invalid fail :: props)
+            let fail =
+              Prop.(is_subfield label ~sub:fd_sub ~super:(Row.proj super_pre label fld_assignment))
+            in
+            env, Prop.invalid fail :: props
           else (
-            (* fd_sub.ty must be a subtyped of the merged super field's type: the 
-             union of its contributors — ?t and super_post, plus super_pre 
+            (* fd_sub.ty must be a subtyped of the merged super field's type: the
+             union of its contributors — ?t and super_post, plus super_pre
              UNLESS ?ρ is [Req] (then it masks super_pre). *)
             let super_base =
               let fld_post = Row.proj super_post label fld_assignment in
@@ -712,11 +748,11 @@ and subrow_infer_super_part_at
     in
     env, field, Prop.conjs props
 
-(* -- Row variables in both sub- and super-row ------------------------------ *)
+(* -- Spread variables in both sub- and super-row --------------------------- *)
 
-(** Exactly ONE row variable on each side: couple them through a fresh intermediary row
-    [mid] (a fresh field per label) instead of resolving either side's variable to the
-    empty row.  [sub <: mid] bounds [?ρ_sub] from above and [mid <: super] bounds
+(** Exactly ONE spread variable on each side: couple them through a fresh intermediary
+    row [mid] (a fresh field per label) instead of resolving either side's variable to
+    the empty row.  [sub <: mid] bounds [?ρ_sub] from above and [mid <: super] bounds
     [?ρ_super] from below; [mid]'s fresh type variables link the two, so [?ρ_sub]'s
     contribution flows through to [?ρ_super].  Sound by transitivity ([sub <: mid <:
     super]).  [mid]'s requiredness is fixed [Req] (measured far better than [Opt] —
@@ -725,9 +761,9 @@ and subrow_infer_super_part_at
     is no longer dropped. *)
 and subrow_infer_couple
       ~(sub : Row.t)
-      ~(sub_row_var : Row_var.t)
+      ~(sub_spread_var : Ty_var.t)
       ~(super : Row.t)
-      ~(super_row_var : Row_var.t)
+      ~(super_spread_var : Ty_var.t)
       (env : Env.t)
   : Env.t * Prop.t
   =
@@ -740,38 +776,38 @@ and subrow_infer_couple
       (fun lbl (env, known) ->
          let env, field = fresh_req_field env in
          env, Label.Map.add lbl field known)
-      (Label.Set.union (Row.label_set sub) (Row.label_set super))
+      (Row_help.subrow_label_set env sub super)
       (env, Label.Map.empty)
   in
   let env, unknown = fresh_req_field env in
   let mid = Row.Row_simple { known; unknown } in
-  let env, prop_sub = subrow_infer_sub ~sub [ sub_row_var ] ~super:mid env in
-  let env, prop_super = subrow_infer_super ~sub:mid ~super [ super_row_var ] env in
+  let env, prop_sub = subrow_infer_sub ~sub [ sub_spread_var ] ~super:mid env in
+  let env, prop_super = subrow_infer_super ~sub:mid ~super [ super_spread_var ] env in
   env, Prop.conj prop_sub prop_super
 
 and subrow_infer_sub_super
       ~(sub : Row.t)
-      ~(sub_row_vars : Row_var.t list)
+      ~(sub_spread_vars : Ty_var.t list)
       ~(super : Row.t)
-      ~(super_row_vars : Row_var.t list)
+      ~(super_spread_vars : Ty_var.t list)
       (env : Env.t)
   : Env.t * Prop.t
   =
-  match sub_row_vars, super_row_vars with
-  | [ sub_row_var ], [ super_row_var ] ->
-    subrow_infer_couple ~sub ~sub_row_var ~super ~super_row_var env
+  match sub_spread_vars, super_spread_vars with
+  | [ sub_spread_var ], [ super_spread_var ] ->
+    subrow_infer_couple ~sub ~sub_spread_var ~super ~super_spread_var env
   | _ ->
-    (* More than one row variable on a side: a side's field is then a merge of two
+    (* More than one spread variable on a side: a side's field is then a merge of two
        unknowns, which has no sound per-label coupling, so we fall back to the DECOUPLED
        solver — bound every variable on each side by resolving the OTHER side's variables
        to their current solutions (an unsolved one becomes the empty row), making it
        concrete, then solve this side against it.  Sound but the cross-side
        ?ρ_sub ↔ ?ρ_super coupling is dropped. *)
     let env, prop_sub =
-      subrow_infer_sub ~sub sub_row_vars ~super:(Row_help.solve_all super env) env
+      subrow_infer_sub ~sub sub_spread_vars ~super:(Row_help.solve_all super env) env
     in
     let env, prop_super =
-      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_row_vars env
+      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_spread_vars env
     in
     env, Prop.conj prop_sub prop_super
 
@@ -805,7 +841,7 @@ and subrow_simple ~(sub : Row.Simple.t) ~(super : Row.Simple.t) (env : Env.t)
 (* == Field descriptors ===================================================== *)
 
 (* Since fields descriptors are a product of two lattices, we need both
-   the sub field requiredness to be less-than-or-equal to the super field 
+   the sub field requiredness to be less-than-or-equal to the super field
    requiredness and the sub field type to be  *)
 and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
   : Env.t * Prop.t
@@ -821,7 +857,7 @@ and subfield label ~(sub : Field_desc.t) ~(super : Field_desc.t) (env : Env.t)
 ;;
 
 (* == Dispatch: record variable constraints + their transitive implications ===
-   [subtype_base]/[subrow] turn two types into a residual [Prop.t] over row/type
+   [subtype_base]/[subrow] turn two types into a residual [Prop.t] over type
    variables.  [dispatch] walks that proposition, records each variable constraint in
    [env], and for every NEW bound generates the implied transitive proposition
    (lower <: upper through the variable) which it dispatches in turn.  Generating
@@ -861,7 +897,6 @@ and tell_conj props ~acc ~failures env =
 and tell_atom (atom : Prop.atom) (env : Env.t) : Env.t * Prop.t =
   match atom with
   | Prop.Subtype_base { sub; super } -> tell_atom_base ~sub ~super env
-  | Prop.Subrow { sub; super } -> tell_atom_row ~sub ~super env
   | Prop.Subfield { label; sub; super } ->
     (* Shouldn't happen *)
     subfield label ~sub ~super env
@@ -875,15 +910,6 @@ and tell_atom_base ~sub ~super env =
   | Base.Flex var_sub, _ -> record_ty_upper var_sub super env
   | _, Base.Flex var_super -> record_ty_lower sub var_super env
   | _ -> subtype_base ~sub ~super env
-
-and tell_atom_row ~sub ~super env =
-  match Row.as_row_var sub, Row.as_row_var super with
-  | Some _var_sub, Some _var_super ->
-    (* Shouldn't happen? *)
-    env, Prop.valid
-  | Some var_sub, _ -> record_row_upper var_sub super env
-  | _, Some var_super -> record_row_lower sub var_super env
-  | _, _ -> subrow ~sub ~super env
 
 and record_ty_upper var_sub super env =
   let super = Base.canon super in
@@ -905,28 +931,6 @@ and record_ty_lower sub var_super env =
   else (
     let supers = Env.Ty_var_env.uppers env.ty_var var_super in
     let props = List.map supers ~f:(fun super -> Prop.is_subtype_base ~sub ~super) in
-    tell_conj props ~acc:[] ~failures:[] env)
-
-and record_row_upper (var_sub : Row_var.t) (super : Row.t) (env : Env.t) =
-  let super = Row.canon super in
-  let row_var, is_new = Env.Row_var_env.add_upper env.row_var var_sub super in
-  let env = { env with row_var } in
-  if not is_new
-  then env, Prop.valid
-  else (
-    let subs = Env.Row_var_env.lowers env.row_var var_sub in
-    let props = List.map subs ~f:(fun sub -> Prop.is_subrow ~sub ~super) in
-    tell_conj props ~acc:[] ~failures:[] env)
-
-and record_row_lower (sub : Row.t) (var_super : Row_var.t) (env : Env.t) =
-  let sub = Row.canon sub in
-  let row_var, is_new = Env.Row_var_env.add_lower env.row_var var_super sub in
-  let env = { env with row_var } in
-  if not is_new
-  then env, Prop.valid
-  else (
-    let supers = Env.Row_var_env.uppers env.row_var var_super in
-    let props = List.map supers ~f:(fun super -> Prop.is_subrow ~sub ~super) in
     tell_conj props ~acc:[] ~failures:[] env)
 ;;
 

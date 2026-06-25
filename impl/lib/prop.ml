@@ -6,10 +6,6 @@ type atom =
       { sub : Base.t
       ; super : Base.t
       }
-  | Subrow of
-      { sub : Row.t
-      ; super : Row.t
-      }
   | Subfield of
       { label : Label.t option
       ; sub : Field_desc.t
@@ -25,7 +21,6 @@ type t =
   | Conj of t list
 
 let is_subtype_base ~sub ~super = Atom (Subtype_base { sub; super })
-let is_subrow ~sub ~super = Atom (Subrow { sub; super })
 let is_subfield label ~sub ~super = Atom (Subfield { label; sub; super })
 let valid = Conj []
 let invalid failure = Disj { failures = [ failure ]; props = [] }
@@ -71,7 +66,8 @@ let disj t1 t2 =
   then t2
   else (
     match t1, t2 with
-    | (Atom _ | Conj _), (Atom _ | Conj _) -> Disj { failures = []; props = [ t1; t2 ] }
+    | (Atom _ | Conj _), (Atom _ | Conj _) ->
+      Disj { failures = []; props = [ t1; t2 ] }
     | Disj { failures = f1; props = p1 }, Disj { failures = f2; props = p2 } ->
       Disj { failures = f1 @ f2; props = p1 @ p2 }
     | Disj { failures; props }, _ -> Disj { failures; props = t2 :: props }

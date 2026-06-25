@@ -1,14 +1,18 @@
 open StdLabels
 
-type t = int
+(* Rigid type parameters: opaque atoms (a string name) introduced by a [forall]
+   quantifier and used at base position ([Base.Rigid]) or, via [Spread], at row
+   position.  Repurposed from the old [Row_param]; flex inference variables are
+   [Ty_var]. *)
+type t = string
 
-let equal = Int.equal
-let pp ppf t = Fmt.(any "ρ" ++ int) ppf t
+let equal = String.equal
+let pp ppf t = Fmt.(any "#" ++ string) ppf t
 let to_string = Fmt.to_to_string pp
 let print = pp Format.std_formatter
 
 module Set = struct
-  include Set.Make (Int)
+  include Set.Make (String)
 
   let pp ppf t = Fmt.(hovbox @@ braces @@ list ~sep:comma pp) ppf @@ elements t
   let to_string = Fmt.to_to_string pp
@@ -16,7 +20,7 @@ module Set = struct
 end
 
 module Map = struct
-  include Map.Make (Int)
+  include Map.Make (String)
 
   let keys t = List.map ~f:fst @@ bindings t
   let keyset t = Set.of_list (keys t)
