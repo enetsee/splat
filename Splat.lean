@@ -1,3 +1,4 @@
 -- Splat: a verified, decidable subtyping/subrow system with rightmost-wins spread semantics.
 import Splat.Syntax
 import Splat.Subtyping
+import Splat.Denotation
