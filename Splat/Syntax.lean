@@ -4,23 +4,27 @@ import Mathlib.Data.String.Basic
 /-!
 # Row substrate: syntax and computation
 
-`Base`/`Row`/`SplatElem`/`FieldDesc` (mutual), `SimpleRow` (nodup-carrying), `GEnv`, and the
-core operations: `nubLabels`, `proj`, `mergeField`/`mergeSimple`, `normalize`, `evalRow`.
+`Base`/`Row`/`SplatElem`/`FieldDesc` (mutual, with a `Spread`-of-base splat element and rigid
+type parameters), `SimpleRow` (nodup-carrying), and the parameter-free core operations:
+`nubLabels`, `proj`, `mergeField`/`mergeSimple`, `normalize`.
 
-A `SimpleRow`'s `unknown` is a full `FieldDesc` — a requiredness together with a type — not a
-bare type.  The requiredness at the unknown position is what lets the row lattice reach a
-*bottom*: `{ ∅ ; .req .bot }` is uninhabited (every absent field is *required* at the empty
+A `SimpleRow`'s `unknown` is a full `FieldDesc` — a requiredness together with a type in contrast to
+Hack's current representation. The requiredness at the unknown position is what lets the row lattice
+reach a *bottom*: `{ ∅ ; .req .bot }` is uninhabited (every absent field is *required* at the empty
 type ⊥, so no record satisfies it), whereas `{ ∅ ; .opt .bot }` is the empty row (every absent
-field optional), the identity for `mergeSimple`.  Were `unknown` a bare type — implicitly
-always optional — these two rows would coincide and the bottom row could not be expressed.
-Accordingly `proj` returns the stored descriptor or `unknown` directly, and `mergeSimple`
-merges the two `unknown` descriptors with `mergeField`.
+field optional), the identity for `mergeSimple`.
+
+Were `unknown` just a type, implicitly always optional, these two rows would coincide and the bottom
+row could not be expressed.
+
+Accordingly `proj` returns the stored descriptor or `unknown` directly, and `mergeSimple` merges the
+two `unknown` descriptors with `mergeField`.
 -/
 
 namespace Splat
 
 abbrev Label    := String
-abbrev RowParam := String
+abbrev Ty_param := String
 
 /-- Primitive base types (OCaml `Prim.t`). -/
 inductive Prim : Type where
@@ -28,25 +32,28 @@ inductive Prim : Type where
   | nat  : Prim
 deriving DecidableEq, Repr
 
-/- -------------------------------------------------------------------------- -/
-/- ## 1. Syntax                                                               -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 1. Syntax                                                                                   -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-
   Base, FieldDesc, Row, SplatElem are mutually recursive:
     Base uses Row (via `shape`)
     Row uses FieldDesc and SplatElem
     FieldDesc uses Base
-    SplatElem uses FieldDesc and Base
+    SplatElem uses Base (via `spread`)
 -/
 mutual
-  /-- Base types (the OCaml `Base.t`, minus the inference-only `Flex`). -/
+  /-- Base types (the OCaml `Base.t`, minus the inference-only `Flex`).  `rigid` is a ∀-bound
+      rigid type parameter (OCaml `Rigid of Ty_param.t`), used at base position directly and at
+      row position via `SplatElem.spread (rigid α)`. -/
   inductive Base : Type where
     | top   : Base
     | bot   : Base
     | prim  : Prim → Base
     | union : Base → Base → Base
     | shape : Row → Base
+    | rigid : Ty_param → Base
 
   /-- Field descriptor.  `req`/`opt` is the requiredness (lower bound, `Req < Opt`); the
       carried `Base` is the type (upper bound). -/
@@ -62,11 +69,12 @@ mutual
     | simple : List (Label × FieldDesc) → FieldDesc → Row
     | splat  : List SplatElem → Row
 
-  /-- A splat element is an inline simple row or a rigid row parameter (no flex: inference
-      is out of scope). -/
+  /-- A splat element is a `Spread` of a base type (OCaml `row_splat_elem = Spread of base`).
+      An inline simple row is `spread (.shape (.simple fs u))`; the bottom-row contribution is
+      `spread .bot`; a rigid row parameter is `spread (.rigid α)`.  (No flex: inference is out
+      of scope.) -/
   inductive SplatElem : Type where
-    | simple : List (Label × FieldDesc) → FieldDesc → SplatElem
-    | rigid  : RowParam → SplatElem
+    | spread : Base → SplatElem
 end
 
 /-- A **simple row**: known fields, an `unknown` field descriptor, and a proof that the known
@@ -76,12 +84,9 @@ structure SimpleRow where
   unknown : FieldDesc
   nodup   : (known.map Prod.fst).Nodup
 
-/-- A ground environment: maps each rigid row parameter to a concrete simple row. -/
-abbrev GEnv := RowParam → SimpleRow
-
-/- -------------------------------------------------------------------------- -/
-/- ## 2. Duplicate-free key lists                                             -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 2. Duplicate-free key lists                                                                 -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- Keep the first occurrence of each label. -/
 def nubLabels : List Label → List Label
@@ -142,9 +147,9 @@ theorem map_fst_eq (f : Label → Label × FieldDesc) (hf : ∀ l, (f l).1 = l) 
     -- `(a :: as).map f = f a :: as.map f`; map `.1` over it; rewrite head by `hf` and tail by IH.
     rw [List.map_cons, List.map_cons, hf a, ih]
 
-/- -------------------------------------------------------------------------- -/
-/- ## 3. Projection and its characterisation lemmas                           -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 3. Projection and its characterisation lemmas                                               -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- Project a simple row at a label.
     Returns the stored descriptor, or the `unknown` descriptor if the label is absent. -/
@@ -199,9 +204,9 @@ theorem proj_not_mem (r : SimpleRow) (l : Label) (h : l ∉ r.known.map Prod.fst
   unfold proj
   rw [lookup_eq_none_keys r.known l h]
 
-/- -------------------------------------------------------------------------- -/
-/- ## 4. Field and row merge                                                  -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 4. Field and row merge                                                                      -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- Rightmost-wins merge of two field descriptors (OCaml `merge_field_desc`).
     • Right `Req t`               → `Req t`            (right Req overrides everything)
@@ -227,7 +232,9 @@ def mergeSimple (left right : SimpleRow) : SimpleRow :=
     unknown := mergeField left.unknown right.unknown
     nodup   := by rw [map_fst_eq _ (fun l => rfl)]; exact nubLabels_nodup _ }
 
-/-- The key structural theorem: `proj` distributes over `mergeSimple`. -/
+/-- The key structural theorem: `proj` distributes over `mergeSimple`. Given two rows `left` and
+    `right` and a label `l`, the field resulting from merging `left` and `right` then projecting
+    is the same as projecting each then merging the fields -/
 theorem proj_mergeSimple (left right : SimpleRow) (l : Label) :
     proj (mergeSimple left right) l = mergeField (proj left l) (proj right l) := by
   -- unfold `proj` and `mergeSimple`, then look `l` up in the merged key-map
@@ -245,9 +252,9 @@ theorem proj_mergeSimple (left right : SimpleRow) (l : Label) :
     rw [mem_nubLabels, List.mem_append, not_or] at h
     rw [lookup_eq_none_keys left.known l h.1, lookup_eq_none_keys right.known l h.2]
 
-/- -------------------------------------------------------------------------- -/
-/- ## 5. Normalisation and row evaluation                                     -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 5. Normalisation                                                                            -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- Turn a raw (possibly duplicate-keyed) field list into a duplicate-free `SimpleRow`,
     keeping the first occurrence of each label.  `proj` is preserved (see `proj_normalize`). -/
@@ -276,9 +283,9 @@ theorem proj_normalize_simplerow (r : SimpleRow) (l : Label) :
     proj (normalize r.known r.unknown) l = proj r l := by
   rw [proj_normalize]; rfl
 
-/- -------------------------------------------------------------------------- -/
-/- ## 6. Distinguished rows                                                   -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 6. Distinguished rows                                                                       -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- The empty / merge-identity row: every absent field is optional at ⊥ (OCaml `Simple.empty`). -/
 def emptyRow : SimpleRow := ⟨[], .opt .bot, List.nodup_nil⟩
@@ -289,23 +296,211 @@ def botRow : SimpleRow := ⟨[], .req .bot, List.nodup_nil⟩
 /-- The top row: every absent field is optional at ⊤ (OCaml `Simple.top`). -/
 def topRow : SimpleRow := ⟨[], .opt .top, List.nodup_nil⟩
 
-/- -------------------------------------------------------------------------- -/
-/- ## 7. Row evaluation under a ground environment                            -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 7. Canonicalisation                                                                         -/
+/- ---------------------------------------------------------------------------------------------- -/
 
-/-- Evaluate a single splat element under a ground environment. -/
-def evalElem (ρ : GEnv) : SplatElem → SimpleRow
-  | .simple fs u => normalize fs u
-  | .rigid n     => ρ n
+/-- Smart union (OCaml `union_base`): `⊤` absorbs, `⊥` is the identity, and a right-nested union
+    is flattened so the result only ever carries a union as a *left* child — which is what makes
+    `canonBase` idempotent.  We do **not** distribute a union of two shapes into a single shape:
+    that would be sound only when the rows differ in at most one field (see `repr.ml`). -/
+def unionBase : Base → Base → Base
+  | .top, _          => .top
+  | _, .top          => .top
+  | .bot, t          => t
+  | t, .bot          => t
+  | t1, .union t2 t3 => unionBase (unionBase t1 t2) t3
+  | t1, t2           => .union t1 t2
+termination_by _ t2 => sizeOf t2
 
-/-- Evaluate a splat under a ground environment (left fold — rightmost wins). -/
-def evalSplat (ρ : GEnv) : List SplatElem → SimpleRow
-  | []      => emptyRow
-  | e :: es => es.foldl (fun acc e => mergeSimple acc (evalElem ρ e)) (evalElem ρ e)
+/- N.B. these `isBot*` predicates are only meaningful *after* canonicalisation. -/
 
-/-- Evaluate any row under a ground environment. -/
-def evalRow (ρ : GEnv) : Row → SimpleRow
-  | .simple fs u  => normalize fs u
-  | .splat  elems => evalSplat ρ elems
+/-- A base is the bottom type exactly when it is `.bot` (post-canon). -/
+def isBotBase : Base → Bool
+  | .bot => true
+  | _    => false
+
+/-- A field descriptor is bottom (uninhabited) when it is *required* at a bottom type; an
+    optional field is always inhabited (by absence). -/
+def isBotField : FieldDesc → Bool
+  | .req b => isBotBase b
+  | .opt _ => false
+
+/-- A simple row is the bottom (uninhabited) row only when it has no known fields and its
+    `unknown` descriptor is bottom — i.e. it is literally `botRow`.  Per the per-field row
+    interpretation, a known field at `req ⊥` is deliberately *not* collapsed here. -/
+def isBotSimple (s : SimpleRow) : Bool := s.known.isEmpty && isBotField s.unknown
+
+/-- A row is bottom when its simple part is; a splat is never recognised as bottom. -/
+def isBotRow : Row → Bool
+  | .simple fs u => fs.isEmpty && isBotField u
+  | .splat _     => false
+
+/-- The simple-row view of a base that is a *concrete* row contribution: a closed shape of a
+    simple row (deduplicated via `normalize`), or the bottom row for `.bot`.  Opaque spreads
+    (`.rigid`), non-shapes, and a shape of a splat have no single-row view (OCaml
+    `base_as_row_simple_opt`). -/
+def baseAsSimple : Base → Option SimpleRow
+  | .shape (.simple fs u) => some (normalize fs u)
+  | .bot                  => some botRow
+  | _                     => none
+
+/-- Merge two adjacent splat elements, but only when both are concrete row contributions; the
+    merged simple row is re-wrapped, collapsing an uninhabited result to `.bot` (OCaml
+    `merge_splat_elem_opt`). -/
+def mergeSplatElem : SplatElem → SplatElem → Option SplatElem
+  | .spread bl, .spread br =>
+    match baseAsSimple bl, baseAsSimple br with
+    | some sl, some sr =>
+      let m := mergeSimple sl sr
+      some (.spread (if isBotSimple m then .bot else .shape (.simple m.known m.unknown)))
+    | _, _ => none
+
+/-- Coalesce adjacent concrete spreads in a single right-to-left pass (OCaml
+    `canon_row_splat_help`): process the tail, then try to merge the head into the head of the
+    processed tail.  A successful merge cascades, since the merged element becomes the new head. -/
+def mergeAdjacent : List SplatElem → List SplatElem
+  | []           => []
+  | left :: rest =>
+    match mergeAdjacent rest with
+    | right :: rest' =>
+      match mergeSplatElem left right with
+      | some merged => merged :: rest'
+      | none        => left :: right :: rest'
+    | [] => [left]
+
+/-- Smart shape constructor (OCaml `Base.shape`): a shape of the bottom row *is* `.bot`. -/
+def shapeBase (row : Row) : Base := if isBotRow row then .bot else .shape row
+
+/-- Smart splat constructor (OCaml `Types.row_splat`): a lone concrete spread collapses to its
+    simple row; otherwise the elements stay a splat. -/
+def rowSplat : List SplatElem → Row
+  | [.spread b] =>
+    match baseAsSimple b with
+    | some s => .simple s.known s.unknown
+    | none   => .splat [.spread b]
+  | elems => .splat elems
+
+/- Canonicalisation (OCaml `canon_*`).  `canonBase` normalises unions and collapses an
+   uninhabited shape to `.bot`; `canonRow` canonicalises each field and, on a splat, inlines
+   `spread (shape r)` / flattens `spread (shape (splat …))` (via `collapseSpread`), then merges
+   adjacent concrete spreads (`mergeAdjacent`) and collapses a lone concrete spread to a simple
+   row.  Opaque `spread (rigid α)` stays put.  A simple row with a `req ⊥` field is *not*
+   collapsed (per-field interpretation).  The explicit list recursions keep the block
+   structurally terminating. -/
+mutual
+  def canonBase : Base → Base
+    | .top         => .top
+    | .bot         => .bot
+    | .prim p      => .prim p
+    | .rigid α     => .rigid α
+    | .union b1 b2 => unionBase (canonBase b1) (canonBase b2)
+    | .shape row   =>
+      let row := canonRow row
+      if isBotRow row then .bot else .shape row
+
+  def canonRow : Row → Row
+    | .simple fs u => .simple (canonFields fs) (canonField u)
+    | .splat elems =>
+      let elems := mergeAdjacent (canonSplatElems elems)
+      match elems with
+      | [.spread b] =>
+        match baseAsSimple b with
+        | some s => .simple s.known s.unknown   -- a lone concrete spread collapses
+        | none   => .splat elems
+      | _ => .splat elems
+
+  def canonField : FieldDesc → FieldDesc
+    | .req b => .req (canonBase b)
+    | .opt b => .opt (canonBase b)
+
+  def canonFields : List (Label × FieldDesc) → List (Label × FieldDesc)
+    | []           => []
+    | (l, d) :: fs => (l, canonField d) :: canonFields fs
+
+  /-- `concat_map collapseSpread`: canonicalise each element, splicing a flattened splat shape. -/
+  def canonSplatElems : List SplatElem → List SplatElem
+    | []      => []
+    | e :: es => collapseSpread e ++ canonSplatElems es
+
+  /-- Canonicalise one spread element: a spread of a (canonicalised) splat shape is *flattened*
+      into its elements; everything else stays a single element. -/
+  def collapseSpread : SplatElem → List SplatElem
+    | .spread base =>
+      match canonBase base with
+      | .shape (.splat elems) => elems
+      | b                     => [.spread b]
+end
+
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 8. Well-formedness                                                                          -/
+/- ---------------------------------------------------------------------------------------------- -/
+
+/-- The `[lower, upper]` bounds of a rigid type parameter (OCaml `Ty_param_env.bounds`). -/
+structure Bounds where
+  lower : Base
+  upper : Base
+
+/-- The parameter-bounds environment Γ: a finite map from each declared parameter to its bounds,
+    modelled as a partial function (`none` = not in the domain).  This is the minimal slice of
+    the eventual full `Env` that the well-formedness predicate needs (OCaml `Ty_param_env.t`). -/
+abbrev ParamEnv := Ty_param → Option Bounds
+
+/-- A base is *shape-or-bottom* — the requirement on a parameter's bounds for that parameter to
+    be usable at *spread* position, where its bound's row must be projectable (OCaml
+    `row_of_base` is total exactly here).  This is a *shallow* check; the bound row's own
+    well-formedness is discharged once, for every parameter, by `WfEnv`. -/
+def ShapeOrBot (b : Base) : Prop := b = .bot ∨ ∃ r, b = .shape r
+
+/- Structural well-formedness of a term against Γ.  The only parameter-dependent conditions are
+   at the leaves: a *base-position* `rigid α` must be declared (`α ∈ dom Γ`); a *spread-position*
+   `spread (rigid α)` must additionally have shape/bottom bounds (so its row is projectable).
+   `spread`s of `top`/`prim`/`union` are ill-formed.  No recursion descends into a parameter's
+   bounds here — that is `WfEnv`'s single pass over the domain — so this stays structural (and,
+   deliberately, does not by itself rule out cyclic bounds; acyclicity is a separate hypothesis
+   added where the topological machinery needs it). -/
+mutual
+  def WfBase (Γ : ParamEnv) : Base → Prop
+    | .top         => True
+    | .bot         => True
+    | .prim _      => True
+    | .union a b   => WfBase Γ a ∧ WfBase Γ b
+    | .shape r     => WfRow Γ r
+    | .rigid α     => (Γ α).isSome = true        -- declared; any bounds (resolved by F-sub)
+
+  def WfRow (Γ : ParamEnv) : Row → Prop
+    | .simple fs u => WfFields Γ fs ∧ WfField Γ u
+    | .splat es    => WfElems Γ es
+
+  def WfField (Γ : ParamEnv) : FieldDesc → Prop
+    | .req b => WfBase Γ b
+    | .opt b => WfBase Γ b
+
+  def WfFields (Γ : ParamEnv) : List (Label × FieldDesc) → Prop
+    | []           => True
+    | (_, d) :: fs => WfField Γ d ∧ WfFields Γ fs
+
+  def WfElems (Γ : ParamEnv) : List SplatElem → Prop
+    | []      => True
+    | e :: es => WfElem Γ e ∧ WfElems Γ es
+
+  def WfElem (Γ : ParamEnv) : SplatElem → Prop
+    | .spread .bot         => True                -- the bottom row
+    | .spread (.shape r)   => WfRow Γ r           -- an inline row (simple or splat)
+    | .spread (.rigid α)   =>                     -- a rigid row parameter: bounds shape/bottom
+      match Γ α with
+      | some b => ShapeOrBot b.lower ∧ ShapeOrBot b.upper
+      | none   => False
+    | .spread .top         => False
+    | .spread (.prim _)    => False
+    | .spread (.union _ _) => False
+end
+
+/-- The bounds environment is well-formed: every declared parameter's `lower` and `upper` bound
+    is itself a well-formed base.  A single quantification over the domain — together with the
+    shallow `rigid` arms above — is what makes the per-term predicates structural while still
+    transitively constraining a parameter reachable only through another's bound. -/
+def WfEnv (Γ : ParamEnv) : Prop :=
+  ∀ α b, Γ α = some b → WfBase Γ b.lower ∧ WfBase Γ b.upper
 
 end Splat

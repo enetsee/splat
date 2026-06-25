@@ -10,9 +10,9 @@ union/`mergeField` algebra used later by the corner reduction.
 
 namespace Splat
 
-/- -------------------------------------------------------------------------- -/
-/- ## Declarative subtyping relations                                         -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## Declarative subtyping relations                                                             -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-
   `SubBase`, `SubField`, `SubField_row` are mutually recursive:
@@ -20,27 +20,27 @@ namespace Splat
   * `SubField` carries a `SubBase` between the two field types;
   * `SubField_row` lifts `SubField` pointwise over every label.
 
-  Why a `Prop`-valued inductive *relation* rather than a `Base → Base → Bool` decision
-  function?  These relations are the declarative *specification* — the meaning of subtyping —
-  not an algorithm:
-  * They are not syntax-directed: `refl`/`trans`/`union_comm` are primitive rules, and `trans`
-    (the cut rule) has no decreasing argument, so this cannot be a terminating `Bool` recursion
-    as stated.  (Turning it into a terminating checker is the work of the decidability layer.)
-  * Soundness is proved by recursion on the *derivation* (the mutual recursor `SubBase.rec`):
-    we need the proof term as evidence to analyse.  A `Bool` returning `true` carries none.
-  * The spec quantifies infinitely — `SubField_row` over all labels, and the semantic subrow
-    later over all compatible ground environments — which is fine in `Prop` but not directly
-    `Bool`-computable.
-  The executable side is recovered separately as a `Decidable (SubBase t u)` instance, which
-  yields `decide : Bool` together with `decide = true ↔ SubBase t u` — so we get both a meaning
-  and a checker, provably equivalent, instead of conflating them.
+  These are *declarative* relations: each is an inductive type whose constructors *are* the
+  inference rules of subtyping. They say *what* subtyping is (the laws it obeys: `refl`,
+  `trans`, `top`/`bot`, the `union` rules, `shape` covariance) not *how* to check it. A value
+  of type `SubBase t u` is exactly a finite proof (a derivation) assembled from those rules, so
+  any term we can build is a valid one by construction (proofs-as-data). The type for a false
+  statement such as `SubBase (.prim .nat) (.prim .bool)` is perfectly writable but *uninhabited*:
+  no constructor sequence produces it.
+
+  So an inhabited `SubBase t u` means only that the subtyping is *derivable* from these rules.
+  That this matches *semantic* truth (every value of type `t` is usable where `u` is expected) is
+  the separate soundness theorem `SubBase t u → ⟦t⟧ ⊆ ⟦u⟧`. The converse (completeness) is
+  deliberately not full: some semantically-true subtypings (e.g. shape/union distributivity) are not
+  derivable.
+
+  The executable checker is recovered separately as a `Decidable (SubBase t u)` instance, giving
+  `decide : Bool` with `decide = true ↔ SubBase t u` — a meaning and a checker, provably equal,
+  rather than conflated.
 -/
 mutual
 
-  /-- Subtyping on base types — the declarative lattice: `bot` at the bottom, `top` at the
-      top, `union` the join, and `shape` covariant in its row.  This is the *specification*:
-      it states the laws directly (including `refl`/`trans`/`union_comm`), and the decision
-      procedure later is proved to decide exactly this relation. -/
+  /-- Subtyping on base types -/
   inductive SubBase : Base → Base → Prop where
     | refl        : SubBase t t
     | top         : SubBase t .top
@@ -63,7 +63,7 @@ mutual
     | req_opt : SubBase t u → SubField (.req t) (.opt u)
 
   /-- Pointwise subrow on simple rows: every label's projection is a subfield.  Quantifying
-      over *all* labels also pins the `unknown` bound, since any absent label projects to it. -/
+      over *all* labels also constrains the `unknown` bound, since any absent label projects to it. -/
   inductive SubField_row : SimpleRow → SimpleRow → Prop where
     | mk : (∀ l, SubField (proj r l) (proj p l)) → SubField_row r p
 end
@@ -72,9 +72,9 @@ end
 def SubField_row.at (h : SubField_row r p) (l : Label) : SubField (proj r l) (proj p l) :=
   match h with | .mk f => f l
 
-/- -------------------------------------------------------------------------- -/
-/- ## Reflexivity                                                             -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## Reflexivity                                                                                 -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 -- `SubBase` reflexivity is the constructor `SubBase.refl`; the field/row versions lift it.
 
@@ -89,9 +89,9 @@ theorem subField_refl (d : FieldDesc) : SubField d d :=
 theorem SubField_row.refl (r : SimpleRow) : SubField_row r r :=
   .mk fun l => subField_refl (proj r l)
 
-/- -------------------------------------------------------------------------- -/
-/- ## Transitivity                                                            -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## Transitivity                                                                                -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 -- `SubBase` transitivity is the constructor `SubBase.trans`.
 
@@ -113,12 +113,12 @@ theorem SubField_row.trans {r r' r'' : SimpleRow}
   -- pointwise: chain the two subfields at each label
   .mk fun l => subField_trans (h1.at l) (h2.at l)
 
-/- -------------------------------------------------------------------------- -/
-/- ## Monotonicity of `mergeField`                                            -/
-/- -------------------------------------------------------------------------- -/
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## Monotonicity of `mergeField`                                                                -/
+/- ---------------------------------------------------------------------------------------------- -/
 
-/-- `union` is monotone in both arguments: send each component into the target union (via
-    `union_left`/`union_right`) and combine with `union_sub`. -/
+/-- `union` is monotone in both arguments: given `asub <: asup` and `bsub <: bsup` we have
+ `(asub|bsub) <: (asup|bsup)` -/
 theorem subBase_union_mono {asub asup bsub bsup : Base}
     (ha : SubBase asub asup) (hb : SubBase bsub bsup) : SubBase (.union asub bsub) (.union asup bsup) :=
   .union_sub -- If asub <: (asup|bsup) and bsub <: (asup|bsup) then (asub|bsub) <: (asup|bsup)
@@ -126,7 +126,7 @@ theorem subBase_union_mono {asub asup bsub bsup : Base}
     (.trans hb .union_right) -- bsub <: bsup <: (asup|bsup)
 
 /-- `mergeField` is monotone in both arguments w.r.t. `SubField` — the per-label engine that
-    makes the whole splat/corner machinery monotone in each rigid's field value. -/
+    makes the whole splat/corner machinery monotone in each type parameter's field value. -/
 theorem mergeField_mono {fdl_sub fdl_sup fdr_sub fdr_sup : FieldDesc}
     (hl : SubField fdl_sub fdl_sup) (hr : SubField fdr_sub fdr_sup) :
     SubField (mergeField fdl_sub fdr_sub) (mergeField fdl_sup fdr_sup) := by
@@ -182,49 +182,5 @@ theorem mergeSimple_mono {lsub lsup rsub rsup : SimpleRow}
   rw [proj_mergeSimple, proj_mergeSimple]
   -- then merge-monotonicity finishes, fed the left and right pointwise subfields
   exact mergeField_mono (hl.at lbl) (hr.at lbl)
-
-/- -------------------------------------------------------------------------- -/
-/- ## Monotonicity of `evalRow` in the ground environment                     -/
-/- -------------------------------------------------------------------------- -/
-
-/-- A left fold of `mergeSimple` is monotone in its accumulator and pointwise in the merged
-    rows. This is the per-splat engine: a splat's evaluation is exactly such a fold, so it
-    inherits monotonicity in the environment. -/
-theorem foldl_mergeSimple_mono {α : Type} (f g : α → SimpleRow)
-    (hfg : ∀ a, SubField_row (f a) (g a)) :
-    ∀ (es : List α) {init init' : SimpleRow}, SubField_row init init' →
-      SubField_row (es.foldl (fun acc a => mergeSimple acc (f a)) init)
-                   (es.foldl (fun acc a => mergeSimple acc (g a)) init')
-  | [],      _, _, hinit => hinit
-  | _ :: es, _, _, hinit =>
-    -- the accumulator advances one step by `mergeSimple _ (f/g a)`, still monotone by
-    -- `mergeSimple_mono`; recurse on the tail with the advanced accumulators
-    foldl_mergeSimple_mono f g hfg es (mergeSimple_mono hinit (hfg _))
-
-/-- Evaluating one splat element is monotone in the environment: an inline simple row ignores
-    ρ (so the two evaluations are equal, hence reflexively related), and a rigid parameter is
-    just looked up, inheriting `ρ n ≤ ρ' n`. -/
-theorem evalElem_mono {ρ ρ' : GEnv} (h : ∀ n, SubField_row (ρ n) (ρ' n)) :
-    ∀ e : SplatElem, SubField_row (evalElem ρ e) (evalElem ρ' e)
-  | .simple fs u => SubField_row.refl (normalize fs u)   -- independent of ρ
-  | .rigid n     => h n                                  -- the looked-up bound
-
-/-- Evaluating a splat is monotone in the environment. -/
-theorem evalSplat_mono {ρ ρ' : GEnv} (h : ∀ n, SubField_row (ρ n) (ρ' n)) :
-    ∀ es : List SplatElem, SubField_row (evalSplat ρ es) (evalSplat ρ' es)
-  | []      => SubField_row.refl emptyRow                -- both sides are the empty row
-  | e :: es =>
-    -- `evalSplat ρ (e :: es)` folds `mergeSimple` over `es` starting from `evalElem ρ e`,
-    -- so the splat fold is monotone elementwise via `evalElem_mono`
-    foldl_mergeSimple_mono (evalElem ρ) (evalElem ρ')
-      (fun a => evalElem_mono h a) es (evalElem_mono h e)
-
-/-- `evalRow` is monotone in the ground environment: if `ρ n ≤ ρ' n` (as `SubField_row`) for
-    every rigid parameter, then `evalRow ρ r ≤ evalRow ρ' r`.  This lets the corner machinery
-    vary one rigid's value and track its effect on the whole evaluated row. -/
-theorem evalRow_mono {ρ ρ' : GEnv} (h : ∀ n, SubField_row (ρ n) (ρ' n)) :
-    ∀ r : Row, SubField_row (evalRow ρ r) (evalRow ρ' r)
-  | .simple fs u => SubField_row.refl (normalize fs u)   -- a bare simple row ignores ρ
-  | .splat es    => evalSplat_mono h es
 
 end Splat
