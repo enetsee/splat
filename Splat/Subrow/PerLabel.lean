@@ -89,6 +89,20 @@ end
 /-- Evaluate a row under a ground instantiation: substitute the parameters, then collapse. -/
 def evalRow (ρ : GEnv) (r : Row) : SimpleRow := collapseRow (substRow ρ r)
 
+/-- The row a bound denotes.  Bounds are *general* `Base` types; there is a row to read off only
+    when the bound is a shape or bottom — which, for a parameter used at *spread* position, is
+    exactly the well-formedness condition `ShapeOrBot` (`WfEnv`).  This is a **total** function: a
+    non-shape, non-bottom bound returns a junk row (the empty row), so every lemma phrased with
+    `rowOfBase` is well-defined for *any* bound, WF or not.  For a non-shape bound those lemmas are
+    still true — about the junk row — so they say nothing useful.  `ShapeOrBot` is therefore *not*
+    required by the intermediate lemmas here; it is supplied at the top level, where the junk arm
+    must be ruled out to claim faithfulness to real subtyping.  (Same total-function + junk-default +
+    WF-proven-unreachable pattern as the syntax file.) -/
+def rowOfBase : Base → Row
+  | .shape r => r
+  | .bot     => .simple [] (.req .bot)
+  | _        => .simple [] (.opt .bot)
+
 /-- `substFields` preserves the key list (it rewrites descriptors, never labels). -/
 theorem substFields_keys (ρ : GEnv) :
     ∀ fs : List (Label × FieldDesc), (substFields ρ fs).map Prod.fst = fs.map Prod.fst
@@ -113,20 +127,27 @@ def Closed (ρ : GEnv) : Prop := ∀ α, substSimple ρ (collapseBase (ρ α)) =
 /- ---------------------------------------------------------------------------------------------- -/
 
 /-- An instantiation is compatible with a bounds environment when it is `Closed` (grounds the
-    parameters fully) and respects every declared parameter's bounds.  The bounds may mention other
-    parameters, so they are substituted under the same `ρ` first, putting both sides of each
-    `SubBase` on the same ground footing.
+    parameters fully) and sends every declared parameter *between its bounds, at the row level*: the
+    parameter's collapsed row lies pointwise between the lower- and upper-bound rows, each evaluated
+    under the same `ρ` (so coupling — bounds mentioning other parameters — and base-position rigids
+    are already ground).
 
-    One refinement is still outstanding: that a spread-position parameter contributes a single row.
-    That is *not* a ban on unions at spread position — a union there denotes a choice and is
-    denotation-preservingly distributed up to the type level by `canon`
-    (`Shape |…, r1|r2, …| ≡ Shape |…, r1, …| | Shape |…, r2, …|`), so by the time the subrow machinery
-    runs every spread is a single shape/bottom.  It is thus expected to be *established by
-    normalisation*, and will be added when a proof needs it. -/
+    The bound is row-level (`SubField_row` on the collapsed rows) rather than base-level `SubBase`
+    because `SubBase` relates shapes only via `shape_sub`, which is *simple-rows only* — too weak to
+    read per-field facts out of a *splat*-shape (coupled) bound.
+
+    NB the bounds are general `Base` types.  Reading a row out of a bound (via `rowOfBase`) is only
+    faithful when the bound is a shape or bottom, i.e. under the WF condition `ShapeOrBot` for
+    spread-position parameters.  That condition is *not* a hypothesis here: `rowOfBase` is total, so
+    for a non-shape bound this clause is well-typed but junk (it compares the junk empty row).  WF is
+    supplied at the top level (where it rules the junk arm out), not in this definition.  Parameters
+    used only at base position (general-type bounds) need the base-level condition instead and are
+    out of scope for the current base-rigid-free phase. -/
 def Compatible (ρ : GEnv) (Γ : TyParamEnv) : Prop :=
   Closed ρ ∧
   ∀ α b, Γ α = some b →
-    SubBase (substBase ρ b.lower) (ρ α) ∧ SubBase (ρ α) (substBase ρ b.upper)
+    SubField_row (evalRow ρ (rowOfBase b.lower)) (collapseBase (ρ α)) ∧
+    SubField_row (collapseBase (ρ α)) (evalRow ρ (rowOfBase b.upper))
 
 /-- The semantic subrow: `r` is a subrow of `p` under `Γ` when, for every compatible
     instantiation, the evaluated simple rows are pointwise related by `SubField_row`.  This is the
@@ -349,5 +370,167 @@ theorem rowFieldAt_eval_compatible (ρ : GEnv) (Γ : TyParamEnv) (hc : Compatibl
     (l : Option Label) (r : Row) :
     substField ρ (rowFieldAt (gOf ρ l) l r) = projOpt (evalRow ρ r) l :=
   rowFieldAt_eval ρ l (gOf_fixed_of_closed ρ l hc.1) r
+
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 18. The coupled box                                                                         -/
+/- ---------------------------------------------------------------------------------------------- -/
+
+/-- The field interval a parameter ranges over at label `l`, under a field assignment `g` that
+    resolves the *other* parameters mentioned in its bounds: the field its lower- and upper-bound
+    rows contribute there.  The interval is *coupled* — it depends on `g` — which is why the corner
+    enumeration must proceed in topological order.  Mirrors the implementation's `field_bounds`. -/
+def fieldBoundsAt (Γ : TyParamEnv) (g : Ty_param → FieldDesc) (l : Option Label)
+    (α : Ty_param) : FieldDesc × FieldDesc :=
+  match Γ α with
+  | some b => (rowFieldAt g l (rowOfBase b.lower), rowFieldAt g l (rowOfBase b.upper))
+  | none   => (.req .bot, .opt .top)
+
+/-- A field descriptor lies in the box `[lo, hi]` when `lo` refines to it and it refines to `hi`. -/
+def InBox (lo hi fd : FieldDesc) : Prop := SubField lo fd ∧ SubField fd hi
+
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 19. Compatible instantiations land in the box                                               -/
+/- ---------------------------------------------------------------------------------------------- -/
+
+/-- A label outside a given finite list — used to read off the `unknown` sub-field of a row, which
+    is what every unmentioned label projects to.  Labels are an infinite type, so a finite key list
+    always leaves one free. -/
+theorem exists_fresh_label (ks : List Label) : ∃ l : Label, l ∉ ks := by
+  obtain ⟨l, hl⟩ := Infinite.exists_notMem_finset ks.toFinset
+  exact ⟨l, fun h => hl (List.mem_toFinset.mpr h)⟩
+
+/-- The `unknown` sub-field is itself a sub-field: project both rows at a label fresh to both
+    key-sets, where each projects to its `unknown`. -/
+theorem SubField_row.unknown {X Y : SimpleRow} (h : SubField_row X Y) :
+    SubField X.unknown Y.unknown := by
+  obtain ⟨l, hl⟩ := exists_fresh_label (X.known.map Prod.fst ++ Y.known.map Prod.fst)
+  have hX : l ∉ X.known.map Prod.fst := fun hm => hl (List.mem_append.mpr (Or.inl hm))
+  have hY : l ∉ Y.known.map Prod.fst := fun hm => hl (List.mem_append.mpr (Or.inr hm))
+  have hsub := h.at l
+  rw [proj_not_mem X l hX, proj_not_mem Y l hY] at hsub
+  exact hsub
+
+/-- A `SubField_row` projected at an *optional* label: `none` reads the `unknown` sub-field. -/
+theorem SubField_row.atOpt {X Y : SimpleRow} (h : SubField_row X Y) :
+    ∀ l : Option Label, SubField (projOpt X l) (projOpt Y l)
+  | none     => h.unknown
+  | some lbl => h.at lbl
+
+/-- **`compatible_inBox` (ground form).**  Under a compatible instantiation, the field a parameter
+    actually contributes at `l` (`gOf ρ l α`) lies between the *grounded* box bounds — the bound
+    rows evaluated under `ρ` and projected at `l`.  Immediate: project the row-level `Compatible`
+    bound at `l`, rewriting the box bounds to the evaluated rows via the bridge. -/
+theorem compatible_inBox (ρ : GEnv) (Γ : TyParamEnv) (hc : Compatible ρ Γ)
+    (l : Option Label) (α : Ty_param) (b : Bounds) (hb : Γ α = some b) :
+    SubField (substField ρ (rowFieldAt (gOf ρ l) l (rowOfBase b.lower))) (gOf ρ l α) ∧
+    SubField (gOf ρ l α) (substField ρ (rowFieldAt (gOf ρ l) l (rowOfBase b.upper))) := by
+  obtain ⟨hlo, hhi⟩ := hc.2 α b hb
+  refine ⟨?_, ?_⟩
+  · rw [rowFieldAt_eval_compatible ρ Γ hc l (rowOfBase b.lower)]
+    exact hlo.atOpt l
+  · rw [rowFieldAt_eval_compatible ρ Γ hc l (rowOfBase b.upper)]
+    exact hhi.atOpt l
+
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 20. Phase 1: base-rigid-free rows, unwrapping the bridge                                     -/
+/- ---------------------------------------------------------------------------------------------- -/
+
+/-- A field is rigid-free when no substitution touches it (its base mentions no parameter). -/
+def RigidFreeField (fd : FieldDesc) : Prop := ∀ ρ', substField ρ' fd = fd
+
+/- The phase-1 restriction: rigids occur only at *spread* position, never inside a field's base.
+   A row is `Ground` when its inline field descriptors are rigid-free; a spread element may be a
+   spread parameter (`.rigid`), the bottom row, or a shape of a further `Ground` row. -/
+mutual
+  def GroundRow : Row → Prop
+    | .simple fs u => GroundFields fs ∧ RigidFreeField u
+    | .splat es    => GroundElems es
+  def GroundFields : List (Label × FieldDesc) → Prop
+    | []           => True
+    | (_, d) :: fs => RigidFreeField d ∧ GroundFields fs
+  def GroundElems : List SplatElem → Prop
+    | []      => True
+    | e :: es => GroundElem e ∧ GroundElems es
+  def GroundElem : SplatElem → Prop
+    | .spread b => GroundSpread b
+  def GroundSpread : Base → Prop
+    | .shape r => GroundRow r
+    | _        => True   -- a spread parameter / bottom (junk top/prim/union excluded by WF)
+end
+
+/-- Substitution fixes a `Ground` field list. -/
+theorem substFields_fixed (ρ : GEnv) : ∀ {fs}, GroundFields fs → substFields ρ fs = fs
+  | [],          _ => rfl
+  | (l, d) :: fs, h => by
+    show (l, substField ρ d) :: substFields ρ fs = (l, d) :: fs
+    rw [substFields_fixed ρ h.2, h.1 ρ]
+
+/- `substField ρ` fixes the per-label field of a `Ground` row, by the same induction as the bridge:
+   a spread parameter is fixed by closedness (`gOf_fixed_of_closed`); an inline row is fixed because
+   its field descriptors are rigid-free; the fold is fixed because `mergeField` is natural. -/
+mutual
+  theorem substField_baseFieldAt_fixed (ρ : GEnv) (l : Option Label) (hc : Closed ρ) :
+      ∀ b, GroundSpread b →
+        substField ρ (baseFieldAt (gOf ρ l) l b) = baseFieldAt (gOf ρ l) l b
+    | .rigid α,              _  => gOf_fixed_of_closed ρ l hc α
+    | .bot,                  _  => rfl
+    | .top,                  _  => rfl
+    | .prim _,               _  => rfl
+    | .union _ _,            _  => rfl
+    | .shape (.simple fs u), hg => by
+        show substField ρ (projOpt (normalize fs u) l) = projOpt (normalize fs u) l
+        rw [substField_projOpt_normalize, substFields_fixed ρ hg.1, hg.2 ρ]
+    | .shape (.splat es),    hg => substField_splatFieldAt_fixed ρ l hc es hg
+
+  theorem substField_elemFieldAt_fixed (ρ : GEnv) (l : Option Label) (hc : Closed ρ) :
+      ∀ e, GroundElem e →
+        substField ρ (elemFieldAt (gOf ρ l) l e) = elemFieldAt (gOf ρ l) l e
+    | .spread b, hg => substField_baseFieldAt_fixed ρ l hc b hg
+
+  theorem substField_splatFieldAt_fixed (ρ : GEnv) (l : Option Label) (hc : Closed ρ) :
+      ∀ es, GroundElems es →
+        substField ρ (splatFieldAt (gOf ρ l) l es) = splatFieldAt (gOf ρ l) l es
+    | [],      _ => rfl
+    | e :: es, h =>
+        substField_splatFoldAt_fixed ρ l hc es h.2 (elemFieldAt (gOf ρ l) l e)
+          (substField_elemFieldAt_fixed ρ l hc e h.1)
+
+  theorem substField_splatFoldAt_fixed (ρ : GEnv) (l : Option Label) (hc : Closed ρ) :
+      ∀ es, GroundElems es → ∀ acc, substField ρ acc = acc →
+        substField ρ (splatFoldAt (gOf ρ l) l es acc) = splatFoldAt (gOf ρ l) l es acc
+    | [],      _, _,   hacc => hacc
+    | e :: es, h, acc, hacc =>
+        substField_splatFoldAt_fixed ρ l hc es h.2 (mergeField acc (elemFieldAt (gOf ρ l) l e))
+          (by rw [substField_mergeField, hacc, substField_elemFieldAt_fixed ρ l hc e h.1])
+end
+
+/-- `substField ρ` fixes the per-label field of a `Ground` row. -/
+theorem substField_rowFieldAt_fixed (ρ : GEnv) (l : Option Label) (hc : Closed ρ) :
+    ∀ r, GroundRow r → substField ρ (rowFieldAt (gOf ρ l) l r) = rowFieldAt (gOf ρ l) l r
+  | .simple fs u, hg => by
+      show substField ρ (projOpt (normalize fs u) l) = projOpt (normalize fs u) l
+      rw [substField_projOpt_normalize, substFields_fixed ρ hg.1, hg.2 ρ]
+  | .splat es,    hg => substField_splatFieldAt_fixed ρ l hc es hg
+
+/-- **The unwrapped bridge (phase 1).**  For a `Ground` row, the symbolic per-label projection
+    *is* the evaluated projection — no `substField` wrapper, since the field is already ground. -/
+theorem rowFieldAt_eval_ground (ρ : GEnv) (l : Option Label) (hc : Closed ρ) (r : Row)
+    (hg : GroundRow r) : rowFieldAt (gOf ρ l) l r = projOpt (evalRow ρ r) l := by
+  rw [← rowFieldAt_eval ρ l (gOf_fixed_of_closed ρ l hc) r, substField_rowFieldAt_fixed ρ l hc r hg]
+
+/-- **`compatible_inBox`, phase-1 form.**  Under a compatible instantiation (with `Ground` bounds),
+    the field a parameter contributes at `l` lies in its (symbolic, coupled) box `fieldBoundsAt`.
+    Unwraps the ground form via `rowFieldAt_eval_ground`, then projects the row-level bound. -/
+theorem inBox_of_compatible (ρ : GEnv) (Γ : TyParamEnv) (hc : Compatible ρ Γ)
+    (l : Option Label) (α : Ty_param) (b : Bounds) (hb : Γ α = some b)
+    (hlo : GroundRow (rowOfBase b.lower)) (hhi : GroundRow (rowOfBase b.upper)) :
+    InBox (rowFieldAt (gOf ρ l) l (rowOfBase b.lower))
+          (rowFieldAt (gOf ρ l) l (rowOfBase b.upper)) (gOf ρ l α) := by
+  obtain ⟨hbl, hbu⟩ := hc.2 α b hb
+  refine ⟨?_, ?_⟩
+  · rw [rowFieldAt_eval_ground ρ l hc.1 (rowOfBase b.lower) hlo]
+    exact hbl.atOpt l
+  · rw [rowFieldAt_eval_ground ρ l hc.1 (rowOfBase b.upper) hhi]
+    exact hbu.atOpt l
 
 end Splat
