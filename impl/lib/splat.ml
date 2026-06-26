@@ -38,8 +38,8 @@ module Row_help = struct
   let bound_label_set (env : Env.t) (params : Ty_param.t list) : Label.Set.t =
     let labels_of = function
       | Base.Shape r -> Row.label_set r
-      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
-        Label.Set.empty
+      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _
+        -> Label.Set.empty
     in
     let all = Env.Ty_param_env.closure env.ty_param (Ty_param.Set.of_list params) in
     Ty_param.Set.fold
@@ -233,8 +233,7 @@ and subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
     let sub_has_spread_var = not (List.is_empty sub_spread_vars)
     and super_has_spread_var = not (List.is_empty super_spread_vars) in
     if sub_has_spread_var && super_has_spread_var
-    then (
-      subrow_infer_sub_super ~sub ~sub_spread_vars ~super ~super_spread_vars env)
+    then subrow_infer_sub_super ~sub ~sub_spread_vars ~super ~super_spread_vars env
     else if sub_has_spread_var
     then subrow_infer_sub ~sub sub_spread_vars ~super env
     else if super_has_spread_var
@@ -721,10 +720,15 @@ and subrow_infer_super_part_at
             Field_desc.is_opt fd_sub
             && Field_desc.is_req (Row.proj super_pre label fld_assignment)
           then (* Opt </:_req Req *)
+            (
             let fail =
-              Prop.(is_subfield label ~sub:fd_sub ~super:(Row.proj super_pre label fld_assignment))
+              Prop.(
+                is_subfield
+                  label
+                  ~sub:fd_sub
+                  ~super:(Row.proj super_pre label fld_assignment))
             in
-            env, Prop.invalid fail :: props
+            env, Prop.invalid fail :: props)
           else (
             (* fd_sub.ty must be a subtyped of the merged super field's type: the
              union of its contributors — ?t and super_post, plus super_pre
@@ -936,11 +940,18 @@ and record_ty_lower sub var_super env =
 
 (* ==Top-level entry points ================================================= *)
 let tell_subtype ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * Prop.t =
+  (* Canonicalise the inputs so [subtype_base]'s recursion (down to [Splat.proj], which
+     assumes flat splats) only ever sees canonical types.  One canon at this boundary
+     suffices: it descends into already-canonical sub-terms. *)
+  let sub = Base.canon sub
+  and super = Base.canon super in
   let env, prop = subtype_base ~sub ~super env in
   tell_prop prop env
 ;;
 
 let tell_subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
+  let sub = Row.canon sub
+  and super = Row.canon super in
   let env, prop = subrow ~sub ~super env in
   tell_prop prop env
 ;;

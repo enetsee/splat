@@ -297,7 +297,8 @@ let subst_vars asn (r : Row.t) : Row.t =
       (Row.splat
          (List.map
             (function
-              | Row.Splat_elem.Spread (Base.Flex i) -> Row.Splat_elem.simple (List.assoc i asn)
+              | Row.Splat_elem.Spread (Base.Flex i) ->
+                Row.Splat_elem.simple (List.assoc i asn)
               | e -> e)
             elems))
 ;;
@@ -336,7 +337,9 @@ let gen2_of gen_simple =
       map2
         (fun a b ->
            Row.splat
-             (Option.to_list a @ [ Row.Splat_elem.spread (Base.flex i) ] @ Option.to_list b))
+             (Option.to_list a
+              @ [ Row.Splat_elem.spread (Base.flex i) ]
+              @ Option.to_list b))
         oi
         oi
     in
@@ -888,9 +891,17 @@ let gen_box =
 let gen_param_side =
   QCheck.Gen.(
     let inline =
-      map (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ])) (oneofl chain_fd)
+      map
+        (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ]))
+        (oneofl chain_fd)
     in
-    let oil = map (function Some x -> [ x ] | None -> []) (opt inline) in
+    let oil =
+      map
+        (function
+          | Some x -> [ x ]
+          | None -> [])
+        (opt inline)
+    in
     let optp name =
       map (fun b -> if b then [ Row.Splat_elem.spread (Base.rigid name) ] else []) bool
     in
@@ -944,7 +955,9 @@ let param_tests =
     { Env.empty with Env.ty_param = tp }
   in
   let sp n = Row.Splat_elem.spread (Base.rigid n) in
-  let inline = Row.Splat_elem.simple (Row.Simple.closed [ "x", Field_desc.opt Base.bot ]) in
+  let inline =
+    Row.Splat_elem.simple (Row.Simple.closed [ "x", Field_desc.opt Base.bot ])
+  in
   let rej name sub super =
     Alcotest.test_case name `Quick (fun () ->
       Alcotest.(check bool) name false (accepts (Splat.tell_subrow ~sub ~super menv)))
@@ -975,24 +988,30 @@ let param_tests =
       (Row.splat [ sp "a"; sp "g" ])
   ; (* (c) a covariant spread var with two distinct lower shapes must resolve to a single
        well-formed row (Row.join), not Spread (Union (Shape, Shape)). *)
-    Alcotest.test_case "spread var with 2 distinct lowers stays a single row" `Quick (fun () ->
-      let v, env = Env.fresh_ty_var Env.empty in
-      let ty_var, _ =
-        Env.Ty_var_env.add_lower
-          env.Env.ty_var
-          v
-          (Base.shape (Row.closed [ "x", Field_desc.req Base.nat ]))
-      in
-      let ty_var, _ =
-        Env.Ty_var_env.add_lower
-          ty_var
-          v
-          (Base.shape (Row.closed [ "y", Field_desc.req Base.bool ]))
-      in
-      let env = { env with Env.ty_var } in
-      match Env.resolve_row env (Row.splat [ Row.Splat_elem.spread (Base.flex v) ]) with
-      | Row.Row_simple _ -> ()
-      | Row.Row_splat _ -> Alcotest.fail "multi-lower spread var resolved to a union row")
+    Alcotest.test_case
+      "spread var with 2 distinct lowers stays a single row"
+      `Quick
+      (fun () ->
+         let v, env = Env.fresh_ty_var Env.empty in
+         let ty_var, _ =
+           Env.Ty_var_env.add_lower
+             env.Env.ty_var
+             v
+             (Base.shape (Row.closed [ "x", Field_desc.req Base.nat ]))
+         in
+         let ty_var, _ =
+           Env.Ty_var_env.add_lower
+             ty_var
+             v
+             (Base.shape (Row.closed [ "y", Field_desc.req Base.bool ]))
+         in
+         let env = { env with Env.ty_var } in
+         match
+           Env.resolve_row env (Row.splat [ Row.Splat_elem.spread (Base.flex v) ])
+         with
+         | Row.Row_simple _ -> ()
+         | Row.Row_splat _ ->
+           Alcotest.fail "multi-lower spread var resolved to a union row")
   ]
 ;;
 
@@ -1020,9 +1039,13 @@ let nested_env (loP, hiP) inline_q =
   let tp = Env.Ty_param_env.add tp "P" ~lower:(bound_of loP) ~upper:(bound_of hiP) in
   let q_inline =
     Option.to_list
-      (Option.map (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ])) inline_q)
+      (Option.map
+         (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ]))
+         inline_q)
   in
-  let qbound = Base.shape (Row.splat (q_inline @ [ Row.Splat_elem.spread (Base.rigid "P") ])) in
+  let qbound =
+    Base.shape (Row.splat (q_inline @ [ Row.Splat_elem.spread (Base.rigid "P") ]))
+  in
   let tp = Env.Ty_param_env.add tp "Q" ~lower:qbound ~upper:qbound in
   { Env.empty with Env.ty_param = tp }
 ;;
@@ -1051,7 +1074,8 @@ let subst_nested inline_q fd_p (r : Row.t) : Row.t =
 
 let forall_inst_nested (loP, hiP) inline_q sub super =
   List.for_all
-    (fun fd_p -> gsubrow (subst_nested inline_q fd_p sub) (subst_nested inline_q fd_p super))
+    (fun fd_p ->
+       gsubrow (subst_nested inline_q fd_p sub) (subst_nested inline_q fd_p super))
     (box loP hiP)
 ;;
 
@@ -1059,7 +1083,9 @@ let forall_inst_nested (loP, hiP) inline_q sub super =
 let gen_nested_side =
   QCheck.Gen.(
     let inline =
-      map (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ])) (oneofl chain_fd)
+      map
+        (fun fd -> Row.Splat_elem.simple (Row.Simple.closed [ "a", fd ]))
+        (oneofl chain_fd)
     in
     let oi = opt inline in
     map2
@@ -1081,7 +1107,8 @@ let gen_nested_case =
 
 let arb_nested_case =
   QCheck.make
-    ~print:(fun (_bP, _iq, sub, super) -> Row.to_string sub ^ " <: " ^ Row.to_string super)
+    ~print:(fun (_bP, _iq, sub, super) ->
+      Row.to_string sub ^ " <: " ^ Row.to_string super)
     gen_nested_case
 ;;
 
@@ -1153,14 +1180,23 @@ let mixed_tests =
       Alcotest.(check bool) name e (accepts (Splat.tell_subrow ~sub ~super mixed_env)))
   in
   [ (* sub side: at al=req nat, ?ρ0 is masked → sub.a=req nat </: req bool *)
-    chk "|..ρ,..al| <: {a:req bool} (masked-assg reject)" false mixed_row
+    chk
+      "|..ρ,..al| <: {a:req bool} (masked-assg reject)"
+      false
+      mixed_row
       (q (Field_desc.req Base.bool))
   ; (* satisfiable with ρ = {a:req nat} *)
-    chk "|..ρ,..al| <: {a:req nat}  (masked-assg accept)" true mixed_row
+    chk
+      "|..ρ,..al| <: {a:req nat}  (masked-assg accept)"
+      true
+      mixed_row
       (q (Field_desc.req Base.nat))
   ; (* super side: at al=req nat, ?ρ0 is masked → req bool </: super.a=req nat *)
-    chk "{a:req bool} <: |..ρ,..al| (masked-assg reject)" false
-      (q (Field_desc.req Base.bool)) mixed_row
+    chk
+      "{a:req bool} <: |..ρ,..al| (masked-assg reject)"
+      false
+      (q (Field_desc.req Base.bool))
+      mixed_row
   ]
 ;;
 
@@ -1169,15 +1205,18 @@ let mixed_tests =
 let canon_spread_tests =
   let sp n = Row.Splat_elem.spread (Base.rigid n) in
   let inl = Row.Splat_elem.simple (Row.Simple.closed [ "x", Field_desc.req Base.nat ]) in
-  [ Alcotest.test_case "canon |..a,..b| keeps two opaque spreads (no merge)" `Quick (fun () ->
-      let r = Row.canon (Row.splat [ sp "a"; sp "b" ]) in
-      Alcotest.(check bool)
-        "two elems + idempotent"
-        true
-        ((match r with
-          | Row.Row_splat { elems } -> List.length elems = 2
-          | _ -> false)
-         && String.equal (Row.to_string r) (Row.to_string (Row.canon r))))
+  [ Alcotest.test_case
+      "canon |..a,..b| keeps two opaque spreads (no merge)"
+      `Quick
+      (fun () ->
+         let r = Row.canon (Row.splat [ sp "a"; sp "b" ]) in
+         Alcotest.(check bool)
+           "two elems + idempotent"
+           true
+           ((match r with
+             | Row.Row_splat { elems } -> List.length elems = 2
+             | _ -> false)
+            && String.equal (Row.to_string r) (Row.to_string (Row.canon r))))
   ; Alcotest.test_case "canon flattens a spread of a shape-of-splat" `Quick (fun () ->
       let inner = Row.splat [ inl; sp "a" ] in
       let r = Row.canon (Row.splat [ Row.Splat_elem.spread (Base.shape inner) ]) in
@@ -1191,14 +1230,17 @@ let canon_spread_tests =
 (* == tail coverage: reachable arms no generator hits ========================= *)
 let coverage_tail_tests =
   [ (* canon collapses an uninhabited shape (disjoint empty-known meet) to Bottom *)
-    Alcotest.test_case "meet to uninhabited shape canonicalises to Bottom" `Quick (fun () ->
-      Alcotest.(check bool)
-        "is_bot"
-        true
-        (Base.is_bot
-           (Base.meet
-              (Base.shape (Row.simple [] (Field_desc.req Base.nat)))
-              (Base.shape (Row.simple [] (Field_desc.req Base.bool))))))
+    Alcotest.test_case
+      "meet to uninhabited shape canonicalises to Bottom"
+      `Quick
+      (fun () ->
+         Alcotest.(check bool)
+           "is_bot"
+           true
+           (Base.is_bot
+              (Base.meet
+                 (Base.shape (Row.simple [] (Field_desc.req Base.nat)))
+                 (Base.shape (Row.simple [] (Field_desc.req Base.bool))))))
   ; (* projecting a [Spread Bottom] (the ⊥ row) yields the bottom field [req ⊥] *)
     Alcotest.test_case "proj of |..⊥| is req ⊥" `Quick (fun () ->
       Alcotest.(check bool)
@@ -1214,7 +1256,11 @@ let coverage_tail_tests =
       let env =
         { Env.empty with
           Env.ty_param =
-            Env.Ty_param_env.add Env.Ty_param_env.empty "z" ~lower:Base.bot ~upper:Base.bot
+            Env.Ty_param_env.add
+              Env.Ty_param_env.empty
+              "z"
+              ~lower:Base.bot
+              ~upper:Base.bot
         }
       in
       Alcotest.(check bool)
@@ -1226,19 +1272,23 @@ let coverage_tail_tests =
               ~super:(Row.open_ [])
               env)))
   ; (* the focused spread var appears NESTED in a field type — resolve ~except leaves it *)
-    Alcotest.test_case "nested focused spread var resolves without crash" `Quick (fun () ->
-      let nested = Base.shape (Row.splat [ Row.Splat_elem.spread (Base.flex rv0) ]) in
-      let _ =
-        Splat.tell_subrow
-          ~sub:
-            (Row.splat
-               [ Row.Splat_elem.simple (Row.Simple.closed [ "x", Field_desc.req nested ])
-               ; Row.Splat_elem.spread (Base.flex rv0)
-               ])
-          ~super:(Row.closed [ "x", Field_desc.opt Base.top ])
-          env_q
-      in
-      Alcotest.(check bool) "ran" true true)
+    Alcotest.test_case
+      "nested focused spread var resolves without crash"
+      `Quick
+      (fun () ->
+         let nested = Base.shape (Row.splat [ Row.Splat_elem.spread (Base.flex rv0) ]) in
+         let _ =
+           Splat.tell_subrow
+             ~sub:
+               (Row.splat
+                  [ Row.Splat_elem.simple
+                      (Row.Simple.closed [ "x", Field_desc.req nested ])
+                  ; Row.Splat_elem.spread (Base.flex rv0)
+                  ])
+             ~super:(Row.closed [ "x", Field_desc.opt Base.top ])
+             env_q
+         in
+         Alcotest.(check bool) "ran" true true)
   ; (* conj of a pending disjunction with an invalid is invalid *)
     Alcotest.test_case "conj (pending disj) invalid = invalid" `Quick (fun () ->
       let pending =

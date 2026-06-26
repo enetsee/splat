@@ -66,8 +66,7 @@ let disj t1 t2 =
   then t2
   else (
     match t1, t2 with
-    | (Atom _ | Conj _), (Atom _ | Conj _) ->
-      Disj { failures = []; props = [ t1; t2 ] }
+    | (Atom _ | Conj _), (Atom _ | Conj _) -> Disj { failures = []; props = [ t1; t2 ] }
     | Disj { failures = f1; props = p1 }, Disj { failures = f2; props = p2 } ->
       Disj { failures = f1 @ f2; props = p1 @ p2 }
     | Disj { failures; props }, _ -> Disj { failures; props = t2 :: props }

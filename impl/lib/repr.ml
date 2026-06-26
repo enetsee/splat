@@ -65,7 +65,6 @@ module Types = struct
     | Req
     | Opt
 
-
   (* -- Meet , join & merge ------------------------------------------------- *)
 
   (* Meet / greatest lower bound for field requiredness: this is aa 2-point 
@@ -249,7 +248,9 @@ module Types = struct
       (match base_as_row_simple_opt bl, base_as_row_simple_opt br with
        | Some sl, Some sr ->
          let merged = merge_row_simple ~left:sl ~right:sr in
-         Some (Spread (if is_bot_simple_row merged then Bottom else Shape (Row_simple merged)))
+         Some
+           (Spread
+              (if is_bot_simple_row merged then Bottom else Shape (Row_simple merged)))
        | _, _ -> None)
   ;;
 
@@ -669,15 +670,15 @@ module Row = struct
     let spread_param_opt (Spread base) =
       match base with
       | Base.Rigid ty_param -> Some ty_param
-      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Shape _ | Base.Flex _ ->
-        None
+      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Shape _ | Base.Flex _
+        -> None
     ;;
 
     let spread_var_opt (Spread base) =
       match base with
       | Base.Flex ty_var -> Some ty_var
-      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Shape _ | Base.Rigid _ ->
-        None
+      | Base.Top | Base.Bottom | Base.Prim _ | Base.Union _ | Base.Shape _ | Base.Rigid _
+        -> None
     ;;
 
     let proj (Spread base) lbl fld_assignment =
@@ -685,7 +686,8 @@ module Row = struct
       | Base.Rigid ty_param -> Ty_param.Map.find ty_param fld_assignment
       | Base.Bottom -> Types.bot_field_desc
       | Base.Shape (Types.Row_simple simple) -> Simple.proj simple lbl
-      | Base.Shape (Types.Row_splat _) | Base.Top | Base.Prim _ | Base.Union _ | Base.Flex _ ->
+      | Base.Shape (Types.Row_splat _)
+      | Base.Top | Base.Prim _ | Base.Union _ | Base.Flex _ ->
         failwith "Row.Splat_elem.proj: unexpected spread element"
     ;;
 
@@ -774,8 +776,7 @@ module Row = struct
       let rec aux rev_elems acc =
         match rev_elems with
         | [] -> acc
-        | Splat_elem.Spread (Base.Rigid ty_param) :: left ->
-          aux left (ty_param :: acc)
+        | Splat_elem.Spread (Base.Rigid ty_param) :: left -> aux left (ty_param :: acc)
         | Splat_elem.Spread Base.Bottom :: _left ->
           (* the bottom row forces the field [Req ⊥]; everything to its left is masked *)
           acc

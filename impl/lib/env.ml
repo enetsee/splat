@@ -11,7 +11,14 @@ module Ty_param_env = struct
 
   let empty = Ty_param.Map.empty
   let find ty_param t = Ty_param.Map.find ty_param t
-  let add t ty_param ~upper ~lower = Ty_param.Map.add ty_param { upper; lower } t
+
+  (* Canonicalise bounds on the way in, so the F-sub rule and [field_bounds]/[row_of_base]
+     (which read bounds straight from the env) only ever see canonical types — the ty-var
+     side already canons in [record_ty_upper]/[record_ty_lower]. *)
+  let add t ty_param ~upper ~lower =
+    Ty_param.Map.add ty_param { upper = Base.canon upper; lower = Base.canon lower } t
+  ;;
+
   let remove t ty_param = Ty_param.Map.remove ty_param t
 
   (* The rigid type parameters a [base] mentions at SPREAD position — i.e. those a
@@ -108,9 +115,7 @@ type t =
   ; next_ty_var : int (* counter for minting fresh type variables *)
   }
 
-let empty =
-  { ty_param = Ty_param_env.empty; ty_var = Ty_var_env.empty; next_ty_var = 0 }
-;;
+let empty = { ty_param = Ty_param_env.empty; ty_var = Ty_var_env.empty; next_ty_var = 0 }
 
 (* Mint a fresh variable: record it with empty bounds AND advance the counter, so every
    variable in play was created here and is therefore present for the strict accessors. *)
@@ -160,8 +165,7 @@ and resolve_elem ?except (env : t) (e : Row.Splat_elem.t) : Row.Splat_elem.t lis
     (match except with
      | Some keep when Ty_var.equal v keep -> [ e ]
      | _ -> resolve_spread_var env v)
-  | Row.Splat_elem.Spread b ->
-    [ Row.Splat_elem.Spread (resolve_base ?except env b) ]
+  | Row.Splat_elem.Spread b -> [ Row.Splat_elem.Spread (resolve_base ?except env b) ]
 
 and resolve_spread_var (env : t) (v : Ty_var.t) : Row.Splat_elem.t list =
   (* A spread'd flex var resolves to its current solution as a ROW.  Combine its bound
