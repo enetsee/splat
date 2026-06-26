@@ -5,3 +5,5 @@ import Splat.Denotation
 import Splat.Subrow.PerLabel
 import Splat.Subrow.Corner
 import Splat.Subrow.Sound
+import Splat.Subrow.Complete
+import Splat.Subrow.Decide
