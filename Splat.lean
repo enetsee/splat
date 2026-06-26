@@ -7,3 +7,4 @@ import Splat.Subrow.Corner
 import Splat.Subrow.Sound
 import Splat.Subrow.Complete
 import Splat.Subrow.Decide
+import Splat.Subrow.Coupled
