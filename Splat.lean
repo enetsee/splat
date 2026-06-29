@@ -8,3 +8,5 @@ import Splat.Subrow.Sound
 import Splat.Subrow.Complete
 import Splat.Subrow.Decide
 import Splat.Subrow.Coupled
+import Splat.Subrow.CoupledComplete
+import Splat.Subrow.Liveness
