@@ -38,10 +38,15 @@ module Types = struct
     | Row_simple of row_simple
     | Row_splat of row_splat
 
-  (* -- Simple rows: known and unknown fields ------------------------------- *)
+  (* -- Simple rows: known and unknown fields -------------------------------
+     [unknown] is the base of the (always optional) absent labels, NOT a full
+     field_desc: a REQUIRED unknown is uninhabited regardless of its base (it
+     demands every absent label be present), so its only real content is "is this
+     row bottom" — and bottom is represented solely as [Base.Bottom].  An absent
+     label thus projects to [Field_desc.opt unknown]. *)
   and row_simple =
     { known : field_desc Label.Map.t
-    ; unknown : field_desc
+    ; unknown : base
     }
 
   (* -- Splats: ordered list of splat elements ------------------------------ *)
@@ -138,12 +143,12 @@ module Types = struct
     let known =
       Label.Map.merge
         (fun _lbl fd_sub_opt fd_sup_opt ->
-           let fd_sub = Option.value fd_sub_opt ~default:r1.unknown
-           and fd_super = Option.value fd_sup_opt ~default:r2.unknown in
+           let fd_sub = Option.value fd_sub_opt ~default:{ req = Opt; base = r1.unknown }
+           and fd_super = Option.value fd_sup_opt ~default:{ req = Opt; base = r2.unknown } in
            Some (meet_field_desc fd_sub fd_super))
         r1.known
         r2.known
-    and unknown = meet_field_desc r1.unknown r2.unknown in
+    and unknown = meet_base r1.unknown r2.unknown in
     { known; unknown }
   ;;
 
@@ -160,12 +165,12 @@ module Types = struct
     let known =
       Label.Map.merge
         (fun _lbl fd1_opt fd2_opt ->
-           let fd1 = Option.value fd1_opt ~default:r1.unknown
-           and fd2 = Option.value fd2_opt ~default:r2.unknown in
+           let fd1 = Option.value fd1_opt ~default:{ req = Opt; base = r1.unknown }
+           and fd2 = Option.value fd2_opt ~default:{ req = Opt; base = r2.unknown } in
            Some (join_field_desc fd1 fd2))
         r1.known
         r2.known
-    and unknown = join_field_desc r1.unknown r2.unknown in
+    and unknown = union_base r1.unknown r2.unknown in
     { known; unknown }
   ;;
 
@@ -189,12 +194,13 @@ module Types = struct
         ~left:{ known = kl; unknown = ul }
         ~right:{ known = kr; unknown = ur }
     =
-    let unknown = merge_field_desc ~left:ul ~right:ur
+    (* Both unknowns are optional, so their merge is just the union of their bases. *)
+    let unknown = union_base ul ur
     and known =
       Label.Map.merge
         (fun _lbl fdl_opt fdr_opt ->
-           let left = Option.value fdl_opt ~default:ul
-           and right = Option.value fdr_opt ~default:ur in
+           let left = Option.value fdl_opt ~default:{ req = Opt; base = ul }
+           and right = Option.value fdr_opt ~default:{ req = Opt; base = ur } in
            Some (merge_field_desc ~left ~right))
         kl
         kr
@@ -210,47 +216,44 @@ module Types = struct
     | Top | Prim _ | Union _ | Shape _ | Flex _ | Rigid _ -> false
   ;;
 
+  (* The known-field bottom test: a [Req ⊥] known field is uninhabited. *)
   let is_bot_field_desc fd =
     match fd.req with
     | Req -> is_bot_base fd.base
     | Opt -> false
   ;;
 
-  let is_bot_simple_row { known; unknown } =
-    Label.Map.is_empty known && is_bot_field_desc unknown
-  ;;
-
+  (* A simple row is NEVER bottom: bottom is solely [Base.Bottom], and the [unknown] is
+     opt-only so it cannot make the row uninhabited.  A splat is bottom exactly when it
+     carries a [Spread Bottom] (which canon then collapses to [Base.Bottom] when wrapped). *)
   let is_bot_row = function
-    | Row_simple simple -> is_bot_simple_row simple
-    | Row_splat _ -> false
+    | Row_simple _ -> false
+    | Row_splat { elems } -> List.exists elems ~f:(fun (Spread base) -> is_bot_base base)
   ;;
 
   let bot_field_desc = { req = Req; base = Bottom }
-  let bot_row_simple = { known = Label.Map.empty; unknown = bot_field_desc }
-  let bot_row = Row_simple bot_row_simple
 
   (* The simple-row view of a base that is a CONCRETE row contribution: a closed shape
-     of a simple row, or [Bottom] (the bottom row [{∅; req ⊥}]).  Opaque spreads
+     of a simple row.  [Bottom] (the bottom row) has NO single-row view — it is handled
+     at the splat level by [is_bot_row] / the [shape] collapse.  Opaque spreads
      ([Rigid]/[Flex]), non-shapes, and a shape of a splat (which is flattened during
-     canon, not merged) have no single-row view. *)
+     canon, not merged) have none either. *)
   let base_as_row_simple_opt (b : base) : row_simple option =
     match b with
     | Shape (Row_simple s) -> Some s
-    | Bottom -> Some bot_row_simple
-    | Top | Prim _ | Union _ | Flex _ | Rigid _ | Shape (Row_splat _) -> None
+    | Bottom | Top | Prim _ | Union _ | Flex _ | Rigid _ | Shape (Row_splat _) -> None
   ;;
 
-  (* Two adjacent spreads merge only when both are concrete row contributions; the
-     merged simple row is re-wrapped (collapsing an uninhabited result to [Bottom]). *)
+  (* Two adjacent spreads merge only when both are concrete row contributions (never a
+     [Spread Bottom], which has no single-row view); the merged simple row — never bottom
+     — is re-wrapped as a shape. *)
   let merge_splat_elem_opt ~left ~right =
     match left, right with
     | Spread bl, Spread br ->
       (match base_as_row_simple_opt bl, base_as_row_simple_opt br with
        | Some sl, Some sr ->
          let merged = merge_row_simple ~left:sl ~right:sr in
-         Some
-           (Spread
-              (if is_bot_simple_row merged then Bottom else Shape (Row_simple merged)))
+         Some (Spread (Shape (Row_simple merged)))
        | _, _ -> None)
   ;;
 
@@ -319,11 +322,10 @@ module Types = struct
     { fd with base }
 
   and canon_row_simple { known; unknown } =
-    (* NB we do not canonicalize a row with known or unknown field descriptors
-       at bottom ([Req x Bottom]) since we have a per-field interpretation
-       for rows *)
+    (* NB we do not canonicalize away a [Req ⊥] KNOWN field since we have a per-field
+       interpretation for rows; the unknown is just a base. *)
     let known = Label.Map.map canon_field_desc known in
-    let unknown = canon_field_desc unknown in
+    let unknown = canon_base unknown in
     { known; unknown }
 
   and canon_row_splat { elems } =
@@ -369,7 +371,7 @@ module Types = struct
 
   and pp_row_simple ppf { known; unknown } =
     Fmt.(
-      braces @@ pair ~sep:comma (Label.Map.pp pp_field_desc) (pp_field_desc ++ any "..."))
+      braces @@ pair ~sep:comma (Label.Map.pp pp_field_desc) (pp_base ++ any "..."))
       ppf
       (known, unknown)
 
@@ -585,37 +587,32 @@ module Row = struct
   module Simple = struct
     type t = Types.row_simple =
       { known : Field_desc.t Label.Map.t
-      ; unknown : Field_desc.t
+      ; unknown : Base.t
       }
 
     (* -- Distinguished elements -- *)
 
     (* The top simple row has all fields optional at type [Top] *)
-    let top = { known = Label.Map.empty; unknown = Field_desc.top }
+    let top = { known = Label.Map.empty; unknown = Base.top }
 
-    (* The bottom simple row has all fields requierd at type [Bottom] *)
-    let bot = { known = Label.Map.empty; unknown = Field_desc.bot }
-
-    (* The empty simple row has no required fields and all optional fields at 
-       type [Bottom]. This is the left and right unit of merge. 
+    (* The empty simple row has no required fields and all optional fields at
+       type [Bottom]. This is the left and right unit of merge.
        NB the empty simple row is _not_ bottom since `Opt _ </: Req _`  *)
-    let empty = { known = Label.Map.empty; unknown = Field_desc.opt Base.bot }
+    let empty = { known = Label.Map.empty; unknown = Base.bot }
 
     (* -- Canonicalization / inhabitedness -- *)
     let canon t = Types.canon_row_simple t
 
-    (* After canonicalization the bottom type is always represented by [Bottom] *)
-    let is_bot { known; unknown } = Label.Map.is_empty known && Field_desc.is_bot unknown
-
     (* -- Ctor /dtor -- *)
 
+    (* [unknown] is the base of the (optional) absent labels. *)
     let of_fields fields unknown =
       let known = Label.Map.of_list fields in
       { known; unknown }
     ;;
 
-    let closed fields = of_fields fields (Field_desc.opt Base.bot)
-    let open_ fields = of_fields fields (Field_desc.opt Base.top)
+    let closed fields = of_fields fields Base.bot
+    let open_ fields = of_fields fields Base.top
     let labels { known; _ } = Label.Map.keys known
     let label_set { known; _ } = Label.Map.keyset known
 
@@ -624,11 +621,12 @@ module Row = struct
 
     (* -- Projection -- *)
 
-    (* NB projection is on optional labels where [None] corresponds to the 
-       an unknown label *)
+    (* NB projection is on optional labels where [None] corresponds to an unknown
+       label; an absent label projects to its (optional) unknown base. *)
     let proj { known; unknown } lbl_opt =
-      Option.value ~default:unknown
-      @@ Option.bind lbl_opt (fun lbl -> Label.Map.find_opt lbl known)
+      match Option.bind lbl_opt (fun lbl -> Label.Map.find_opt lbl known) with
+      | Some fd -> fd
+      | None -> Field_desc.opt unknown
     ;;
 
     (* -- Pretty printing -- *)
@@ -842,7 +840,9 @@ module Row = struct
 
   (* -- Distinguished elements -- *)
   let top = Row_simple Simple.top
-  let bot = Row_simple Simple.bot
+
+  (* The bottom row is the [Spread Bottom] contribution; it shape-wraps to [Base.Bottom]. *)
+  let bot = Row_splat (Splat.of_list [ Splat_elem.spread Base.bot ])
   let empty = Row_simple Simple.empty
 
   (* -- Canonicalization -- *)
@@ -854,18 +854,28 @@ module Row = struct
 
   (* Canon first so any splat whose holes are resolved collapses to a simple row;
      a splat that survives (unresolved variable / rigid) has no single-row meet/join
-     and raises (substitute the variable's current solution before combining). *)
+     and raises (substitute the variable's current solution before combining).  The
+     bottom row is now a splat ([Spread Bottom]), so handle it up front: it is the meet
+     absorber / join identity (preserving the old behaviour when [bot] was a simple row). *)
   let meet t1 t2 =
-    Types.canon_row (Types.meet_row (Types.canon_row t1) (Types.canon_row t2))
+    if is_bot t1 || is_bot t2
+    then bot
+    else Types.canon_row (Types.meet_row (Types.canon_row t1) (Types.canon_row t2))
   ;;
 
-  let join t1 t2 = Types.join_row (Types.canon_row t1) (Types.canon_row t2)
+  let join t1 t2 =
+    if is_bot t1
+    then Types.canon_row t2
+    else if is_bot t2
+    then Types.canon_row t1
+    else Types.join_row (Types.canon_row t1) (Types.canon_row t2)
+  ;;
 
   (* -- Ctors / dtors -- *)
 
   let simple fields unknown = Row_simple (Simple.of_fields fields unknown)
-  let closed fields = simple fields (Field_desc.opt Base.bot)
-  let open_ fields = simple fields (Field_desc.opt Base.top)
+  let closed fields = simple fields Base.bot
+  let open_ fields = simple fields Base.top
 
   let splat elems =
     match elems with

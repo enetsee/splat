@@ -198,7 +198,7 @@ and resolve_spread_var (env : t) (v : Ty_var.t) : Row.Splat_elem.t list =
 and resolve_simple ?except (env : t) (s : Row.Simple.t) : Row.Simple.t =
   Row.Simple.
     { known = Label.Map.map (fun fd -> resolve_field ?except env fd) s.known
-    ; unknown = resolve_field ?except env s.unknown
+    ; unknown = resolve_base ?except env s.unknown
     }
 
 and resolve_field ?except (env : t) (fd : Field_desc.t) : Field_desc.t =

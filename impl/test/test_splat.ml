@@ -85,7 +85,7 @@ and gen_row fuel =
        Row.simple knowns u)
     (QCheck.Gen.opt (gen_field fuel))
     (QCheck.Gen.opt (gen_field fuel))
-    (gen_field fuel)
+    (gen_base fuel)
 ;;
 
 let pp = Base.to_string
@@ -193,10 +193,12 @@ let solution env =
 
 (* == ROW-VARIABLE differential ==============================================
    A single flex row variable on one side, the other side ground; inline rows
-   and fields over the chain {⊥,nat,⊤} at label "a" only — so the row universe
-   below (every chain-field simple row over "a") is COMPLETE: any witness lives
-   in it.  This exercises subrow_infer_sub / subrow_infer_super + the dispatch
-   row closure, which nothing else touches. *)
+   over the chain {⊥,nat,⊤} at label "a" only.  The known field "a" ranges over
+   every chain field-desc; the UNKNOWN tail ranges over the chain BASES (it is
+   opt-only — a required unknown is unrepresentable).  So the row universe below
+   is COMPLETE for the opt-only semantics: any witness lives in it.  This
+   exercises subrow_infer_sub / subrow_infer_super + the dispatch row closure,
+   which nothing else touches. *)
 let chain_fd =
   [ Field_desc.req Base.bot
   ; Field_desc.req Base.nat
@@ -207,7 +209,10 @@ let chain_fd =
   ]
 ;;
 
-let simple_a fa tail =
+(* Unknown tails are opt-only, so they are just bases. *)
+let chain_base = [ Base.bot; Base.nat; Base.top ]
+
+let simple_a fa (tail : Base.t) =
   Row.Simple.of_fields
     (match fa with
      | Some f -> [ "a", f ]
@@ -217,7 +222,7 @@ let simple_a fa tail =
 
 let row_universe =
   List.concat_map
-    (fun fa -> List.map (fun tail -> simple_a fa tail) chain_fd)
+    (fun fa -> List.map (fun tail -> simple_a fa tail) chain_base)
     (None :: List.map (fun f -> Some f) chain_fd)
 ;;
 
@@ -242,7 +247,7 @@ let gen_simple_a =
   QCheck.Gen.map2
     simple_a
     (QCheck.Gen.opt (QCheck.Gen.oneofl chain_fd))
-    (QCheck.Gen.oneofl chain_fd)
+    (QCheck.Gen.oneofl chain_base)
 ;;
 
 let gen1_of gen_simple =
@@ -275,7 +280,7 @@ let gen_simple_opt =
   QCheck.Gen.map2
     simple_a
     (QCheck.Gen.opt (QCheck.Gen.oneofl chain_opt))
-    (QCheck.Gen.oneofl chain_opt)
+    (QCheck.Gen.oneofl chain_base)
 ;;
 
 let gen_row_query_opt = gen1_of gen_simple_opt
@@ -378,7 +383,7 @@ and ground_row r =
 
 and ground_simple (s : Row.Simple.t) : Row.Simple.t =
   let g (fd : Field_desc.t) = { fd with base = ground_base fd.base } in
-  { known = Label.Map.map g s.known; unknown = g s.unknown }
+  { known = Label.Map.map g s.known; unknown = ground_base s.unknown }
 ;;
 
 (* Recover ?ρ0's solved row from a closed env, grounded to a concrete simple row. *)
@@ -1229,18 +1234,18 @@ let canon_spread_tests =
 
 (* == tail coverage: reachable arms no generator hits ========================= *)
 let coverage_tail_tests =
-  [ (* canon collapses an uninhabited shape (disjoint empty-known meet) to Bottom *)
+  [ (* canon collapses a shape whose row is bottom (a splat carrying [Spread Bottom]) to
+       Bottom — the only surviving Shape→Bottom arm now that a simple row is never bottom *)
     Alcotest.test_case
-      "meet to uninhabited shape canonicalises to Bottom"
+      "shape of a Spread-Bottom splat canonicalises to Bottom"
       `Quick
       (fun () ->
          Alcotest.(check bool)
            "is_bot"
            true
            (Base.is_bot
-              (Base.meet
-                 (Base.shape (Row.simple [] (Field_desc.req Base.nat)))
-                 (Base.shape (Row.simple [] (Field_desc.req Base.bool))))))
+              (Base.canon
+                 (Base.Shape (Row.splat [ Row.Splat_elem.spread Base.bot ])))))
   ; (* projecting a [Spread Bottom] (the ⊥ row) yields the bottom field [req ⊥] *)
     Alcotest.test_case "proj of |..⊥| is req ⊥" `Quick (fun () ->
       Alcotest.(check bool)

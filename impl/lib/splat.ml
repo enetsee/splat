@@ -442,15 +442,16 @@ and subrow_infer_sub_part
   let env, known, unknown, props =
     List.fold_left
       labels
-      ~init:(env, Label.Map.empty, Field_desc.top, [])
+      ~init:(env, Label.Map.empty, Base.top, [])
       ~f:(fun (env, known, unknown, props) label ->
         let env, field, prop =
           subrow_infer_sub_part_at label ~sub_pre ~sub_post ~sub ~super env
         in
+        (* The unknown is opt-only, so its contribution is just the field's base. *)
         let known, unknown =
           match label with
           | Some lbl -> Label.Map.add lbl field known, unknown
-          | None -> known, field
+          | None -> known, field.Field_desc.base
         in
         env, known, unknown, prop :: props)
   in
@@ -520,19 +521,28 @@ and subrow_infer_sub_part_at
        field isn't masked and it doesn't occur in the row to the left at [Req]
        then this spread variable MUST be at [Req]*)
     let is_req =
-      List.exists live ~f:(fun (_, fd_super, fld_assignement) ->
-        let fd_sub_pre = Row.proj sub_pre label fld_assignement in
-        (* Force the spread variable to [Req] if either:
-           - the field is [Req] in super and [Opt] (absent-supplying) in sub_pre, so
-             only the spread variable can supply the requiredness; or
-           - sub_pre's TYPE does not fit super: then the spread variable must be [Req]
-             to MASK the offending sub_pre (a [Req] field overwrites everything to its
-             left).  Without this, the [Opt] branch keeps sub_pre's type in the merged
-             union and the (satisfiable) field is over-rejected.
-           Mirrors the [must_req] disjunction of scratch [construct_upper]. *)
-        (Field_desc.is_req fd_super && Field_desc.is_opt fd_sub_pre)
-        || Prop.is_invalid
-             (snd (subtype_base ~sub:fd_sub_pre.base ~super:fd_super.base env)))
+      (* At the UNKNOWN label the spread variable's contribution is opt-only: a required
+         unknown is unrepresentable (uninhabited regardless of base), so we never force
+         [Req] there to mask an ill-typed [sub_pre].  Instead the [Opt] branch keeps
+         sub_pre's type in the merged union and checks it against super directly; if it
+         doesn't fit, the query rejects — correct and complete, since the only witness
+         would have been a [Req]-unknown row, which no longer exists. *)
+      match label with
+      | None -> false
+      | Some _ ->
+        List.exists live ~f:(fun (_, fd_super, fld_assignement) ->
+          let fd_sub_pre = Row.proj sub_pre label fld_assignement in
+          (* Force the spread variable to [Req] if either:
+             - the field is [Req] in super and [Opt] (absent-supplying) in sub_pre, so
+               only the spread variable can supply the requiredness; or
+             - sub_pre's TYPE does not fit super: then the spread variable must be [Req]
+               to MASK the offending sub_pre (a [Req] field overwrites everything to its
+               left).  Without this, the [Opt] branch keeps sub_pre's type in the merged
+               union and the (satisfiable) field is over-rejected.
+             Mirrors the [must_req] disjunction of scratch [construct_upper]. *)
+          (Field_desc.is_req fd_super && Field_desc.is_opt fd_sub_pre)
+          || Prop.is_invalid
+               (snd (subtype_base ~sub:fd_sub_pre.base ~super:fd_super.base env)))
     in
     (* Since the spread variable is live under some assignements we generate a
        fresh type variable and accumulate constraints *)
@@ -615,15 +625,17 @@ and subrow_infer_super_part
   let env, known, unknown, props =
     List.fold_left
       labels
-      ~init:(env, Label.Map.empty, Field_desc.bot, [])
+      ~init:(env, Label.Map.empty, Base.bot, [])
       ~f:(fun (env, known, unknown, props) label ->
         let env, field, prop =
           subrow_infer_super_part_at label ~super_pre ~super_post ~super ~sub env
         in
+        (* The unknown is opt-only, so its contribution is just the field's base (the
+           degenerate [live = []] case returns [Field_desc.bot], i.e. the ⊥ base). *)
         let known, unknown =
           match label with
           | Some lbl -> Label.Map.add lbl field known, unknown
-          | None -> known, field
+          | None -> known, field.Field_desc.base
         in
         env, known, unknown, prop :: props)
   in
@@ -759,10 +771,11 @@ and subrow_infer_super_part_at
     the empty row.  [sub <: mid] bounds [?ρ_sub] from above and [mid <: super] bounds
     [?ρ_super] from below; [mid]'s fresh type variables link the two, so [?ρ_sub]'s
     contribution flows through to [?ρ_super].  Sound by transitivity ([sub <: mid <:
-    super]).  [mid]'s requiredness is fixed [Req] (measured far better than [Opt] —
+    super]).  [mid]'s KNOWN fields are fixed [Req] (measured far better than [Opt] —
     forcing the sub side [Req] over-rejects much less than forcing the super side [Opt]),
     so the keep-both requiredness gap remains; the point is that the cross-side coupling
-    is no longer dropped. *)
+    is no longer dropped.  [mid]'s unknown is opt-only (a fresh base) — a required unknown
+    is unrepresentable. *)
 and subrow_infer_couple
       ~(sub : Row.t)
       ~(sub_spread_var : Ty_var.t)
@@ -783,8 +796,8 @@ and subrow_infer_couple
       (Row_help.subrow_label_set env sub super)
       (env, Label.Map.empty)
   in
-  let env, unknown = fresh_req_field env in
-  let mid = Row.Row_simple { known; unknown } in
+  let ty_var, env = Env.fresh_ty_var env in
+  let mid = Row.Row_simple { known; unknown = Base.flex ty_var } in
   let env, prop_sub = subrow_infer_sub ~sub [ sub_spread_var ] ~super:mid env in
   let env, prop_super = subrow_infer_super ~sub:mid ~super [ super_spread_var ] env in
   env, Prop.conj prop_sub prop_super
