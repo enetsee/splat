@@ -1,242 +1,23 @@
+import Splat.Subrow.Irrelevance
 import Splat.Subrow.CoupledComplete
 
 /-!
-# Liveness and the free-single-side corner optimization
+# The coupled optimized check (faithful to the implementation's `corners_for`)
 
-The coupled decision (`CoupledComplete.lean` §63) checks the *full* `rigidCorners` (up to four per
-parameter) over *every* mentioned parameter.  The implementation (`splat.ml`, `corners_for`) checks
-far fewer corners; this file begins proving those cuts faithful.
-
-The first cut is **liveness** (`Row.live_spread_at`): at a given label, only the spread parameters
-occurring to the right of a *definite* `Req` masker can reach the projection — a `Req` field overrides
-everything to its left under the rightmost-wins merge, so anything left of one is masked.  The
-implementation enumerates only the live parameters; everything else is irrelevant.
-
-We model that exactly: `defMaskerElem` is a spread element that forces `Req` regardless of the
-assignment (the bottom row `⊥`, or an inline simple row whose projection is `Req`); `LiveAt` collects
-a spread `rigid α` only when no such masker lies to its right; and `splatFieldAt_irrel` proves a
-parameter that is not live at a label cannot change that label's field.  This is the masking
-refinement of the relevance lemma (§28): there a parameter was irrelevant when *unmentioned*, here it
-is irrelevant when *masked* even if mentioned.
-
-The nested splat-shape spread element (`spread (shape (splat …))`) cannot occur in canonical input —
-`canon` flattens it (`collapseSpread`) and the implementation's scan treats it as opaque — so it is
-excluded here by a flatness side-condition `NoNestedSplat`.
+The selected-corner enumeration with a per-parameter corner selector, the adequacy conditions a
+selector must meet (free-single-side, masking, liveness), the proof that an adequate selector decides
+`SemSubRow` exactly as the full enumeration, and the concrete `cornersFor` selector mirroring the
+implementation.  This is the general (interdependent-bounds) layer; it threads the box-shift the
+ground layer (`GroundOpt`) avoids.
 -/
 
 namespace Splat
 
-/- ---------------------------------------------------------------------------------------------- -/
-/- ## 64. Definite maskers and liveness                                                            -/
-/- ---------------------------------------------------------------------------------------------- -/
-
-/-- A spread element that forces a `Req` field at `l` *no matter the assignment* — so it masks every
-    contribution to its left under the rightmost-wins fold.  Mirrors the maskers `Row.live_spread_at`
-    stops at: the bottom row (always `Req ⊥`) and an inline simple row whose projection is `Req`.  A
-    spread `rigid` is never a definite masker — its requiredness depends on the assignment. -/
-def defMaskerElem (l : Option Label) : SplatElem → Bool
-  | .spread .bot                    => true
-  | .spread (.shape (.simple fs u)) => (projOpt (normalize fs u) l).isReq
-  | _                               => false
-
-/-- Whether a list of spread elements contains a definite masker at `l`.  The fold's running
-    accumulator is discarded once a definite masker is reached, so the elements left of one cannot
-    reach the projection. -/
-def defMasks (l : Option Label) : List SplatElem → Bool
-  | []      => false
-  | e :: es => defMaskerElem l e || defMasks l es
-
-/-- Parameter `α` is **live** at `l` among the spread elements: it occurs as a spread `rigid α` with
-    no definite masker to its right (the elements right of `e` are exactly the tail, since the fold
-    merges left-to-right and a rightward `Req` masks the left).  Mirrors `Row.live_spread_at`, which
-    scans right-to-left collecting spread `rigid`s until the first definite masker. -/
-def LiveAt (l : Option Label) (α : Ty_param) : List SplatElem → Prop
-  | []      => False
-  | e :: es => LiveAt l α es ∨ (e = .spread (.rigid α) ∧ defMasks l es = false)
-
-/-- A row's live parameters at `l`: a simple row has none (it has no spread parameters); a splat
-    row's are its elements'.  Mirrors the spread structure of `rowMentions` (§28). -/
-def RowLiveAt (l : Option Label) (α : Ty_param) : Row → Prop
-  | .simple _ _ => False
-  | .splat es   => LiveAt l α es
-
-/-- No spread element is a nested splat shape `spread (shape (splat …))`.  `canon` flattens such
-    elements away (`collapseSpread`), so canonical input always satisfies this; it lets the liveness
-    scan treat every element as either a parameter, a definite masker, or assignment-independent. -/
-def NoNestedSplat : List SplatElem → Prop
-  | []      => True
-  | e :: es => (∀ es', e ≠ .spread (.shape (.splat es'))) ∧ NoNestedSplat es
-
-/-- A row carries no nested splat shape at spread position. -/
-def RowNoNested : Row → Prop
-  | .simple _ _ => True
-  | .splat es   => NoNestedSplat es
-
-/- ---------------------------------------------------------------------------------------------- -/
-/- ## 65. A non-live parameter cannot change the label's field                                     -/
-/- ---------------------------------------------------------------------------------------------- -/
-
-/-- A `Req` field on the right of a merge overrides the left accumulator entirely (the masking step). -/
-theorem mergeField_req (acc : FieldDesc) (t : Base) : mergeField acc (.req t) = .req t := rfl
-
-/-- The fold over `es` is unchanged when the assignment moves only at a non-live `α`, even starting
-    from different accumulators — provided the two accumulators are either equal or about to be
-    discarded by a definite masker (`defMasks l es`).  The accumulator-relation is what carries the
-    masking through the induction: once a definite masker is reached the differing accumulators are
-    overwritten, and beyond it the surviving elements do not depend on `α` (it is not live there). -/
-theorem splatFoldAt_irrel {g g' : Ty_param → FieldDesc} {α : Ty_param} {l : Option Label}
-    (hag : ∀ β, β ≠ α → g β = g' β) :
-    ∀ (es : List SplatElem), NoNestedSplat es → ¬ LiveAt l α es →
-      ∀ acc acc' : FieldDesc, (acc = acc' ∨ defMasks l es = true) →
-        splatFoldAt g l es acc = splatFoldAt g' l es acc' := by
-  intro es
-  induction es with
-  | nil =>
-    -- empty fold returns the accumulator; `defMasks l [] = false`, so the two accumulators are equal
-    intro _ _ acc acc' hcc
-    rcases hcc with rfl | hdm
-    case inl => rfl
-    case inr => exact Bool.noConfusion hdm
-  | cons e es ih =>
-    intro hflat hlive acc acc' hcc
-    -- one fold step merges `e`'s field into each accumulator, then recurses on the tail
-    show splatFoldAt g l es (mergeField acc (elemFieldAt g l e))
-       = splatFoldAt g' l es (mergeField acc' (elemFieldAt g' l e))
-    -- the new accumulators are again equal-or-about-to-be-masked; the case analysis on `e` supplies it
-    have hdisj : mergeField acc (elemFieldAt g l e) = mergeField acc' (elemFieldAt g' l e)
-        ∨ defMasks l es = true := by
-      cases e with
-      | spread b =>
-        cases b with
-        | rigid β =>
-          by_cases hβ : β = α
-          case pos =>
-            -- `e = spread (rigid α)`: not being live forces a definite masker in the tail
-            subst hβ
-            right
-            by_contra hne
-            have hfalse : defMasks l es = false := by
-              cases hd : defMasks l es with
-              | false => rfl
-              | true  => exact absurd hd hne
-            exact hlive (Or.inr ⟨rfl, hfalse⟩)
-          case neg =>
-            -- `β ≠ α`: the element's field is `g β = g' β`, so equality survives a masker-free tail
-            have hgb : g β = g' β := hag β hβ
-            rcases hcc with hac | hdm
-            case inl =>
-              left
-              show mergeField acc (g β) = mergeField acc' (g' β)
-              rw [hac, hgb]
-            case inr =>
-              -- `e` is not a masker, so a masker in `e :: es` lies in `es`
-              right; exact hdm
-        | bot =>
-          -- definite masker: `Req ⊥` overrides both accumulators identically
-          left
-          show mergeField acc (FieldDesc.req .bot) = mergeField acc' (FieldDesc.req .bot)
-          rw [mergeField_req, mergeField_req]
-        | top =>
-          -- assignment-independent, not a masker
-          rcases hcc with hac | hdm
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr => right; exact hdm
-        | prim p =>
-          rcases hcc with hac | hdm
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr => right; exact hdm
-        | union a b =>
-          rcases hcc with hac | hdm
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr => right; exact hdm
-        | shape row =>
-          cases row with
-          | simple fs u =>
-            -- assignment-independent; whether it masks depends on its projection's requiredness
-            cases hf : projOpt (normalize fs u) l with
-            | req t =>
-              -- definite masker: `Req t` overrides both accumulators identically
-              left
-              show mergeField acc (projOpt (normalize fs u) l) = mergeField acc' (projOpt (normalize fs u) l)
-              rw [hf, mergeField_req, mergeField_req]
-            | opt t =>
-              -- not a masker
-              rcases hcc with hac | hdm
-              case inl =>
-                left
-                show mergeField acc (projOpt (normalize fs u) l) = mergeField acc' (projOpt (normalize fs u) l)
-                rw [hac]
-              case inr =>
-                right
-                -- `defMaskerElem` here is `(opt t).isReq = false`, so the masker is in `es`
-                simp only [defMasks, defMaskerElem, hf, FieldDesc.isReq, Bool.false_or] at hdm
-                exact hdm
-          | splat es' =>
-            -- nested splat shape: ruled out by flatness
-            exact absurd rfl (hflat.1 es')
-    exact ih hflat.2 (fun h => hlive (Or.inl h)) _ _ hdisj
-
-/-- A parameter not live at `l` among the spread elements does not change the field they contribute
-    there, under any assignment move confined to it. -/
-theorem splatFieldAt_irrel {g g' : Ty_param → FieldDesc} {α : Ty_param} {l : Option Label}
-    (hag : ∀ β, β ≠ α → g β = g' β) (es : List SplatElem)
-    (hflat : NoNestedSplat es) (hlive : ¬ LiveAt l α es) :
-    splatFieldAt g l es = splatFieldAt g' l es := by
-  cases es with
-  | nil => rfl
-  | cons e es' =>
-    -- the head seeds the fold; the seed is either assignment-independent or about to be masked
-    show splatFoldAt g l es' (elemFieldAt g l e) = splatFoldAt g' l es' (elemFieldAt g' l e)
-    have hhead : elemFieldAt g l e = elemFieldAt g' l e ∨ defMasks l es' = true := by
-      cases e with
-      | spread b =>
-        cases b with
-        | rigid β =>
-          by_cases hβ : β = α
-          case pos =>
-            -- `e = spread (rigid α)`: not being live forces a definite masker in the tail
-            subst hβ
-            right
-            by_contra hne
-            have hfalse : defMasks l es' = false := by
-              cases hd : defMasks l es' with
-              | false => rfl
-              | true  => exact absurd hd hne
-            exact hlive (Or.inr ⟨rfl, hfalse⟩)
-          case neg => left; show g β = g' β; exact hag β hβ
-        | bot => left; rfl
-        | top => left; rfl
-        | prim p => left; rfl
-        | union a b => left; rfl
-        | shape row =>
-          cases row with
-          | simple fs u => left; rfl
-          | splat es'' => exact absurd rfl (hflat.1 es'')
-    exact splatFoldAt_irrel hag es' hflat.2 (fun h => hlive (Or.inl h)) _ _ hhead
-
-/-- **Liveness irrelevance.**  A parameter not live at `l` in a row does not change the row's field
-    there.  The masking refinement of relevance (§28 `rowFieldAt_congr`): there an *unmentioned*
-    parameter is irrelevant, here a *masked* one is too. -/
-theorem rowFieldAt_liveAt_irrel {g g' : Ty_param → FieldDesc} {α : Ty_param} {l : Option Label}
-    (hag : ∀ β, β ≠ α → g β = g' β) (r : Row)
-    (hflat : RowNoNested r) (hlive : ¬ RowLiveAt l α r) :
-    rowFieldAt g l r = rowFieldAt g' l r := by
-  cases r with
-  | simple fs u => rfl
-  | splat es    => exact splatFieldAt_irrel hag es hflat hlive
-
-/-- Resetting a field's base to its own base is the identity. -/
-theorem setBase_self (d : FieldDesc) : d.setBase d.base = d := by cases d <;> rfl
-
-/- ---------------------------------------------------------------------------------------------- -/
-/- ## 66. The selected-corner enumeration                                                          -/
-/- ---------------------------------------------------------------------------------------------- -/
-
 variable [∀ a b : Base, Decidable (SubBase a b)]
 
-/-- The per-label goal at an assignment: the sub-row's field is a subfield of the super-row's. -/
-abbrev goalAt (l : Option Label) (r p : Row) (c : Ty_param → FieldDesc) : Prop :=
-  SubField (rowFieldAt c l r) (rowFieldAt c l p)
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 68. The selected-corner enumeration                                                        -/
+/- ---------------------------------------------------------------------------------------------- -/
 
 /-- The coupled enumeration with a per-parameter **corner selector** `sel` in place of the full
     `rigidCorners`.  Identical in shape to `coupledCornerAssigns` (§41) — walk `Ts` front-to-back,
@@ -251,201 +32,13 @@ def coupledCornerAssignsSel (Γ : TyParamEnv) (l : Option Label)
       (sel T (fieldBoundsAt Γ fa l T).1 (fieldBoundsAt Γ fa l T).2).flatMap
         (fun d => coupledCornerAssignsSel Γ l sel Ts (Function.update fa T d))
 
-/- ---------------------------------------------------------------------------------------------- -/
-/- ## 67. Masking irrelevance (R-relative liveness)                                              -/
-/- ---------------------------------------------------------------------------------------------- -/
-
-/-- An element that masks at `l` *relative to a set `R` of parameters known to be `Req`*: a definite
-    masker (§64), or a spread of a parameter in `R` (whose field is `Req` under the assignment, so it
-    overrides everything to its left under the rightmost-wins fold).  Generalises §64's `defMaskerElem`
-    by also counting the `R`-parameters — the always-required rigids the masking analysis identifies. -/
-def MaskerElemR (R : Ty_param → Prop) (l : Option Label) (e : SplatElem) : Prop :=
-  defMaskerElem l e = true ∨ ∃ u, e = .spread (.rigid u) ∧ R u
-
-/-- A list of elements contains an `R`-masker. -/
-def MasksR (R : Ty_param → Prop) (l : Option Label) : List SplatElem → Prop
-  | []      => False
-  | e :: es => MaskerElemR R l e ∨ MasksR R l es
-
-/-- `α` is **live relative to `R`**: it occurs as a spread `rigid α` with no `R`-masker to its right. -/
-def LiveAtR (R : Ty_param → Prop) (l : Option Label) (α : Ty_param) : List SplatElem → Prop
-  | []      => False
-  | e :: es => LiveAtR R l α es ∨ (e = .spread (.rigid α) ∧ ¬ MasksR R l es)
-
-/-- A row's `R`-relative liveness at `l` (none for a simple row). -/
-def RowLiveAtR (R : Ty_param → Prop) (l : Option Label) (α : Ty_param) : Row → Prop
-  | .simple _ _ => False
-  | .splat es   => LiveAtR R l α es
-
-omit [∀ a b : Base, Decidable (SubBase a b)] in
-/-- An element that is neither a definite masker nor a spread parameter is not an `R`-masker. -/
-theorem not_maskerElemR_of {R : Ty_param → Prop} {l : Option Label} {e : SplatElem}
-    (hdm : defMaskerElem l e = false) (hnr : ∀ u, e ≠ .spread (.rigid u)) :
-    ¬ MaskerElemR R l e := by
-  rintro (h | ⟨u, hu, _⟩)
-  · rw [hdm] at h; exact Bool.noConfusion h
-  · exact hnr u hu
-
-omit [∀ a b : Base, Decidable (SubBase a b)] in
-/-- The `R`-relative analogue of `splatFoldAt_irrel` (§65): the fold is unchanged when the assignment
-    moves only at `T`, provided `T` is not live relative to `R` and `R`'s parameters are required under
-    the assignment (and distinct from `T`).  The `R`-masker case is the only addition over §65 — a
-    spread `rigid u` with `u ∈ R` carries a `Req` field (`hRreq`) equal across the two assignments
-    (`u ≠ T`), so it overrides both accumulators identically. -/
-theorem splatFoldAt_irrelR {c c' : Ty_param → FieldDesc} {T : Ty_param} {l : Option Label}
-    (R : Ty_param → Prop) (hag : ∀ β, β ≠ T → c β = c' β)
-    (hRreq : ∀ u, R u → (c u).isReq = true) (hRneT : ∀ u, R u → u ≠ T) :
-    ∀ (es : List SplatElem), NoNestedSplat es → ¬ LiveAtR R l T es →
-      ∀ acc acc' : FieldDesc, (acc = acc' ∨ MasksR R l es) →
-        splatFoldAt c l es acc = splatFoldAt c' l es acc' := by
-  intro es
-  induction es with
-  | nil =>
-    intro _ _ acc acc' hcc
-    rcases hcc with rfl | hms
-    case inl => rfl
-    case inr => exact hms.elim
-  | cons e es ih =>
-    intro hflat hlive acc acc' hcc
-    show splatFoldAt c l es (mergeField acc (elemFieldAt c l e))
-       = splatFoldAt c' l es (mergeField acc' (elemFieldAt c' l e))
-    have hdisj : mergeField acc (elemFieldAt c l e) = mergeField acc' (elemFieldAt c' l e)
-        ∨ MasksR R l es := by
-      cases e with
-      | spread b =>
-        cases b with
-        | rigid β =>
-          by_cases hβ : β = T
-          case pos =>
-            -- `e = spread (rigid T)`: not being `R`-live forces an `R`-masker in the tail
-            subst hβ
-            right
-            by_contra hnm
-            exact hlive (Or.inr ⟨rfl, hnm⟩)
-          case neg =>
-            by_cases hRβ : R β
-            case pos =>
-              -- `β ∈ R`: its field is `Req` under both assignments and overrides each accumulator
-              left
-              have hreq : (c β).isReq = true := hRreq β hRβ
-              have hcc' : c β = c' β := hag β hβ
-              show mergeField acc (c β) = mergeField acc' (c' β)
-              rw [← hcc']
-              cases hcβ : c β with
-              | req b' => rw [mergeField_req, mergeField_req]
-              | opt b' => rw [hcβ] at hreq; exact Bool.noConfusion hreq
-            case neg =>
-              -- `β ∉ R`, `β ≠ T`: not a masker; its field agrees across the two assignments
-              have hcc' : c β = c' β := hag β hβ
-              rcases hcc with hac | hms
-              case inl => left; show mergeField acc (c β) = mergeField acc' (c' β); rw [hac, hcc']
-              case inr =>
-                right
-                rcases hms with hme | hms'
-                · exfalso
-                  rcases hme with hdm | ⟨u, hu, hRu⟩
-                  · exact Bool.noConfusion hdm
-                  · simp only [SplatElem.spread.injEq, Base.rigid.injEq] at hu
-                    subst hu; exact hRβ hRu
-                · exact hms'
-        | bot =>
-          left
-          show mergeField acc (FieldDesc.req .bot) = mergeField acc' (FieldDesc.req .bot)
-          rw [mergeField_req, mergeField_req]
-        | top =>
-          rcases hcc with hac | hms
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr =>
-            right; rcases hms with hme | hms'
-            · exact absurd hme (not_maskerElemR_of rfl (fun u hu => Base.noConfusion (SplatElem.spread.inj hu)))
-            · exact hms'
-        | prim p =>
-          rcases hcc with hac | hms
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr =>
-            right; rcases hms with hme | hms'
-            · exact absurd hme (not_maskerElemR_of rfl (fun u hu => Base.noConfusion (SplatElem.spread.inj hu)))
-            · exact hms'
-        | union a b =>
-          rcases hcc with hac | hms
-          case inl => left; show mergeField acc (FieldDesc.opt .bot) = mergeField acc' (FieldDesc.opt .bot); rw [hac]
-          case inr =>
-            right; rcases hms with hme | hms'
-            · exact absurd hme (not_maskerElemR_of rfl (fun u hu => Base.noConfusion (SplatElem.spread.inj hu)))
-            · exact hms'
-        | shape row =>
-          cases row with
-          | simple fs u =>
-            cases hf : projOpt (normalize fs u) l with
-            | req t =>
-              left
-              show mergeField acc (projOpt (normalize fs u) l) = mergeField acc' (projOpt (normalize fs u) l)
-              rw [hf, mergeField_req, mergeField_req]
-            | opt t =>
-              rcases hcc with hac | hms
-              case inl =>
-                left
-                show mergeField acc (projOpt (normalize fs u) l) = mergeField acc' (projOpt (normalize fs u) l)
-                rw [hac]
-              case inr =>
-                right; rcases hms with hme | hms'
-                · refine absurd hme (not_maskerElemR_of ?_ (fun u hu => Base.noConfusion (SplatElem.spread.inj hu)))
-                  simp only [defMaskerElem, hf, FieldDesc.isReq]
-                · exact hms'
-          | splat es' => exact absurd rfl (hflat.1 es')
-    exact ih hflat.2 (fun h => hlive (Or.inl h)) _ _ hdisj
-
-omit [∀ a b : Base, Decidable (SubBase a b)] in
-/-- A parameter not live relative to `R` does not change the field a spread list contributes. -/
-theorem splatFieldAt_irrelR {c c' : Ty_param → FieldDesc} {T : Ty_param} {l : Option Label}
-    (R : Ty_param → Prop) (hag : ∀ β, β ≠ T → c β = c' β)
-    (hRreq : ∀ u, R u → (c u).isReq = true) (hRneT : ∀ u, R u → u ≠ T)
-    (es : List SplatElem) (hflat : NoNestedSplat es) (hlive : ¬ LiveAtR R l T es) :
-    splatFieldAt c l es = splatFieldAt c' l es := by
-  cases es with
-  | nil => rfl
-  | cons e es' =>
-    show splatFoldAt c l es' (elemFieldAt c l e) = splatFoldAt c' l es' (elemFieldAt c' l e)
-    have hhead : elemFieldAt c l e = elemFieldAt c' l e ∨ MasksR R l es' := by
-      cases e with
-      | spread b =>
-        cases b with
-        | rigid β =>
-          by_cases hβ : β = T
-          case pos => subst hβ; right; by_contra hnm; exact hlive (Or.inr ⟨rfl, hnm⟩)
-          case neg => left; show c β = c' β; exact hag β hβ
-        | bot => left; rfl
-        | top => left; rfl
-        | prim p => left; rfl
-        | union a b => left; rfl
-        | shape row =>
-          cases row with
-          | simple fs u => left; rfl
-          | splat es'' => exact absurd rfl (hflat.1 es'')
-    exact splatFoldAt_irrelR R hag hRreq hRneT es' hflat.2 (fun h => hlive (Or.inl h)) _ _ hhead
-
-omit [∀ a b : Base, Decidable (SubBase a b)] in
-/-- **Masking irrelevance.**  A parameter not live relative to `R` in a row does not change the row's
-    field there.  When `R` is the set of always-required parameters, this is the masking shortcut's
-    independence fact: a parameter overwritten by an always-required field to its right cannot affect
-    the projection. -/
-theorem rowFieldAt_liveAtR_irrel {c c' : Ty_param → FieldDesc} {T : Ty_param} {l : Option Label}
-    (R : Ty_param → Prop) (hag : ∀ β, β ≠ T → c β = c' β)
-    (hRreq : ∀ u, R u → (c u).isReq = true) (hRneT : ∀ u, R u → u ≠ T)
-    (r : Row) (hflat : RowNoNested r) (hlive : ¬ RowLiveAtR R l T r) :
-    rowFieldAt c l r = rowFieldAt c' l r := by
-  cases r with
-  | simple fs u => rfl
-  | splat es    => exact splatFieldAt_irrelR R hag hRreq hRneT es hflat hlive
-
-omit [∀ a b : Base, Decidable (SubBase a b)] in
-/-- A subfield of a required field is required. -/
-theorem subField_isReq {x y : FieldDesc} (h : SubField x y) (hy : y.isReq = true) :
-    x.isReq = true := by
-  cases h with
-  | req_req _ => rfl
-  | req_opt _ => rfl
-  | opt_opt _ => exact Bool.noConfusion hy
+/-- A parameter is **always required** at `l`: its upper-bound row projects to a required field there
+    under every assignment.  Such a parameter takes only required corners (`coupledCornerAssigns_isReq`
+    below), so it acts as a definite masker of everything to its left — the masking analysis's
+    always-required rightward rigid, restricted to the case where the requiredness is forced by the
+    bound itself (independent of the assignment). -/
+def AlwaysReqAt (Γ : TyParamEnv) (l : Option Label) (u : Ty_param) : Prop :=
+  ∀ g, (fieldBoundsAt Γ g l u).2.isReq = true
 
 /-- **Always-required parameters take required corners.**  If a parameter's upper bound projects to a
     required field at `l` under *every* assignment, then every corner the enumeration assigns it is
@@ -474,16 +67,8 @@ theorem coupledCornerAssigns_isReq (Γ : TyParamEnv) (l : Option Label) (u : Ty_
       exact ih hnodup' hurest (Function.update fa U d) c hcd
 
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 68. The selector adequacy condition                                                        -/
+/- ## 69. The selector adequacy condition                                                        -/
 /- ---------------------------------------------------------------------------------------------- -/
-
-/-- A parameter is **always required** at `l`: its upper-bound row projects to a required field there
-    under every assignment.  Such a parameter takes only required corners (`coupledCornerAssigns_isReq`,
-    §70), so it acts as a definite masker of everything to its left — the masking analysis's
-    always-required rightward rigid, restricted to the case where the requiredness is forced by the
-    bound itself (independent of the assignment). -/
-def AlwaysReqAt (Γ : TyParamEnv) (l : Option Label) (u : Ty_param) : Prop :=
-  ∀ g, (fieldBoundsAt Γ g l u).2.isReq = true
 
 /-- A selector is **adequate** at `T` when its choice for `T` is one the full check can be cut down to
     without changing the answer.  The disjuncts mirror `corners_for`'s branches: keep the full
@@ -506,9 +91,11 @@ def SelAdequate (Γ : TyParamEnv) (l : Option Label) (r p : Row)
   ∨ ((∀ lo hi, sel T lo hi = [lo]) ∧ (∀ U ∈ Ts, ¬ DependsOn Γ U T)
       ∧ ¬ RowLiveAtR (fun u => rowMentions r u ∧ u ≠ T ∧ AlwaysReqAt Γ l u) l T r ∧ RowNoNested r)
 
+
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 69. The selected check decides exactly what the full check does                            -/
+/- ## 70. The selected check decides exactly what the full check does                            -/
 /- ---------------------------------------------------------------------------------------------- -/
+
 
 /-- **Cross-seed corner correspondence for a free parameter.**  When `T` is free for `Ts` (no `Ts`
     parameter depends on it) and outside `Ts`, every corner `c` of the enumeration seeded at
@@ -644,14 +231,9 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         obtain ⟨c₀, hc₀mem, hag, hcT, hc₀T⟩ :=
           match_off_T Γ l Ts' hnodup' htopoTl T hTnotin hfree' fa d (fieldBoundsAt Γ fa l T).2 hcd
         have hGc₀ : goalAt l r p c₀ := Hfull_hi c₀ hc₀mem
-        have hmono : ∀ β, SubField (c β) (c₀ β) := by
-          intro β; by_cases hβ : β = T
-          case pos => subst hβ; rw [hcT, hc₀T]; exact (mem_rigidCorners hd).2
-          case neg => rw [hag β hβ]; exact subField_refl _
-        have hr : SubField (rowFieldAt c l r) (rowFieldAt c₀ l r) := rowFieldAt_mono hmono l r
         have hpeq : rowFieldAt c l p = rowFieldAt c₀ l p := rowFieldAt_liveAt_irrel hag p hflatp hlivep
-        show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-        rw [hpeq]; exact subField_trans hr hGc₀
+        -- super side independent (`T` not live there), sub side monotone — the upper cut
+        exact goalCut_hi hag (by rw [hcT, hc₀T]; exact (mem_rigidCorners hd).2) hpeq hGc₀
       · intro Hfull c hc
         rw [coupledCornerAssignsSel, List.mem_flatMap] at hc
         obtain ⟨d, hd, hcd⟩ := hc
@@ -679,14 +261,9 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         obtain ⟨c₀, hc₀mem, hag, hcT, hc₀T⟩ :=
           match_off_T Γ l Ts' hnodup' htopoTl T hTnotin hfree' fa d (fieldBoundsAt Γ fa l T).1 hcd
         have hGc₀ : goalAt l r p c₀ := Hfull_lo c₀ hc₀mem
-        have hmono : ∀ β, SubField (c₀ β) (c β) := by
-          intro β; by_cases hβ : β = T
-          case pos => subst hβ; rw [hcT, hc₀T]; exact (mem_rigidCorners hd).1
-          case neg => rw [hag β hβ]; exact subField_refl _
-        have hp : SubField (rowFieldAt c₀ l p) (rowFieldAt c l p) := rowFieldAt_mono hmono l p
         have hreq : rowFieldAt c l r = rowFieldAt c₀ l r := rowFieldAt_liveAt_irrel hag r hflatr hliver
-        show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-        rw [hreq]; exact subField_trans hGc₀ hp
+        -- sub side independent (`T` not live there), super side monotone — the lower cut
+        exact goalCut_lo hag (by rw [hcT, hc₀T]; exact (mem_rigidCorners hd).1) hreq hGc₀
       · intro Hfull c hc
         rw [coupledCornerAssignsSel, List.mem_flatMap] at hc
         obtain ⟨d, hd, hcd⟩ := hc
@@ -714,11 +291,6 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         obtain ⟨c₀, hc₀mem, hag, hcT, hc₀T⟩ :=
           match_off_T Γ l Ts' hnodup' htopoTl T hTnotin hfree' fa d (fieldBoundsAt Γ fa l T).2 hcd
         have hGc₀ : goalAt l r p c₀ := Hfull_hi c₀ hc₀mem
-        have hmono : ∀ β, SubField (c β) (c₀ β) := by
-          intro β; by_cases hβ : β = T
-          case pos => subst hβ; rw [hcT, hc₀T]; exact (mem_rigidCorners hd).2
-          case neg => rw [hag β hβ]; exact subField_refl _
-        have hr : SubField (rowFieldAt c l r) (rowFieldAt c₀ l r) := rowFieldAt_mono hmono l r
         -- the always-required maskers hold required values: in the tail by `coupledCornerAssigns_isReq`,
         -- in the seed by `hseedReq`
         have hRreq : ∀ u, (rowMentions p u ∧ u ≠ T ∧ AlwaysReqAt Γ l u) → (c u).isReq = true := by
@@ -730,8 +302,8 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         have hpeq : rowFieldAt c l p = rowFieldAt c₀ l p :=
           rowFieldAt_liveAtR_irrel (fun u => rowMentions p u ∧ u ≠ T ∧ AlwaysReqAt Γ l u)
             hag hRreq (fun u hu => hu.2.1) p hflatp hmaskp
-        show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-        rw [hpeq]; exact subField_trans hr hGc₀
+        -- super side independent (`T` masked there), sub side monotone — the upper cut
+        exact goalCut_hi hag (by rw [hcT, hc₀T]; exact (mem_rigidCorners hd).2) hpeq hGc₀
       · intro Hfull c hc
         rw [coupledCornerAssignsSel, List.mem_flatMap] at hc
         obtain ⟨d, hd, hcd⟩ := hc
@@ -759,11 +331,6 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         obtain ⟨c₀, hc₀mem, hag, hcT, hc₀T⟩ :=
           match_off_T Γ l Ts' hnodup' htopoTl T hTnotin hfree' fa d (fieldBoundsAt Γ fa l T).1 hcd
         have hGc₀ : goalAt l r p c₀ := Hfull_lo c₀ hc₀mem
-        have hmono : ∀ β, SubField (c₀ β) (c β) := by
-          intro β; by_cases hβ : β = T
-          case pos => subst hβ; rw [hcT, hc₀T]; exact (mem_rigidCorners hd).1
-          case neg => rw [hag β hβ]; exact subField_refl _
-        have hp : SubField (rowFieldAt c₀ l p) (rowFieldAt c l p) := rowFieldAt_mono hmono l p
         have hRreq : ∀ u, (rowMentions r u ∧ u ≠ T ∧ AlwaysReqAt Γ l u) → (c u).isReq = true := by
           rintro u ⟨hmen, huT, hAR⟩
           by_cases huTs : u ∈ Ts'
@@ -773,8 +340,8 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
         have hreq : rowFieldAt c l r = rowFieldAt c₀ l r :=
           rowFieldAt_liveAtR_irrel (fun u => rowMentions r u ∧ u ≠ T ∧ AlwaysReqAt Γ l u)
             hag hRreq (fun u hu => hu.2.1) r hflatr hmaskr
-        show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-        rw [hreq]; exact subField_trans hGc₀ hp
+        -- sub side independent (`T` masked there), super side monotone — the lower cut
+        exact goalCut_lo hag (by rw [hcT, hc₀T]; exact (mem_rigidCorners hd).1) hreq hGc₀
       · intro Hfull c hc
         rw [coupledCornerAssignsSel, List.mem_flatMap] at hc
         obtain ⟨d, hd, hcd⟩ := hc
@@ -786,9 +353,11 @@ theorem goalcheck_sel_iff (Γ : TyParamEnv) (l : Option Label) (r p : Row)
           (hseed_step _ hlo_mem)).mpr hFull_lo c hcd
 
 
+
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 70. The coupled characterization against the selected enumeration                          -/
+/- ## 71. The coupled characterization against the selected enumeration                          -/
 /- ---------------------------------------------------------------------------------------------- -/
+
 
 /-- **Coupled characterization, selected enumeration.**  The §63 characterization with the cheaper
     selected enumeration in place of the full one: for a *per-label* adequate selector `selAt` with
@@ -828,9 +397,11 @@ theorem semSubRow_iff_coupledCornersSel (r p : Row) (Γ : TyParamEnv) (Ts : List
     (hadeq l₀ hl₀) dflt
     (fun u hmen _ huts => absurd (Or.elim hmen (hrelr u) (hrelp u)) huts)).symm
 
+
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 71. The `corners_for` selector                                                             -/
+/- ## 72. The `corners_for` selector                                                             -/
 /- ---------------------------------------------------------------------------------------------- -/
+
 
 open Classical in
 /-- The implementation's `corners_for` (`splat.ml`), free-single-side and masking cuts.  A *free*
@@ -916,9 +487,11 @@ theorem semSubRow_iff_cornersFor (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_par
     hnodup htopo hclosed hr hp hdecl hTs_all hground hcons hconsist hdflt hrelr hrelp hlf hboxcons
     (fun l₀ _ T _ => cornersFor_adequate Γ r p Ts (some l₀) hflatr hflatp T)
 
+
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 72. Liveness pruning: a non-live parameter can be dropped from the enumeration               -/
+/- ## 73. Liveness pruning: a non-live parameter can be dropped from the enumeration             -/
 /- ---------------------------------------------------------------------------------------------- -/
+
 
 /-- **Liveness pruning.**  A *free* parameter (no parameter in `Ts'` depends on it) that is live in
     neither row can be removed from the enumeration list altogether without changing the per-label
@@ -969,114 +542,5 @@ theorem goalcheck_drop_live (Γ : TyParamEnv) (l : Option Label) (r p : Row)
     rw [Function.update_eq_self] at hc₀mem
     exact (hindep hag).mpr (Hdrop c₀ hc₀mem)
 
-/- ---------------------------------------------------------------------------------------------- -/
-/- ## 73. Ground (fixed-box) corner cuts, read directly                                            -/
-/- ---------------------------------------------------------------------------------------------- -/
-
-/-! When every parameter's bound rows are *ground* (mention no parameters) the field box
-`fieldBoundsAt Γ g l α` does not depend on the assignment `g`, so the corner enumeration is the
-*fixed-box* cartesian `cornerAssigns` (§37) rather than the threaded `coupledCornerAssigns`.  Over a
-fixed box the optimization reads off in one step, with none of the topological threading the coupled
-case needs — and masking is *unrestricted*: an always-required masker is just a parameter whose
-(fixed) box upper is `Req`, no assignment-quantifier.  These per-parameter cut lemmas are that clean
-form; iterating them over a parameter list is the same peel the coupled `goalcheck_sel_iff` performs in
-general. -/
-
-/-- **Upper-endpoint cut (fixed box).**  If the super-row is independent of `T` across the box corners
-    (`hpindep` — supplied below by non-liveness or masking), then checking only the corners that pin
-    `T` to its upper endpoint suffices: the sub side is monotone in `T`, so the upper endpoint is the
-    worst case. -/
-theorem cornerAssigns_pin_hi (l : Option Label) (r p : Row)
-    (box : Ty_param → FieldDesc × FieldDesc) (dflt : Ty_param → FieldDesc)
-    (Ts : List Ty_param) (hnodup : Ts.Nodup) (T : Ty_param) (hT : T ∈ Ts)
-    (hboxcons : ∀ U, SubField (box U).1 (box U).2)
-    (hpindep : ∀ c : Ty_param → FieldDesc, (∀ U ∈ Ts, c U ∈ rigidCorners (box U).1 (box U).2) →
-       rowFieldAt c l p = rowFieldAt (Function.update c T (box T).2) l p)
-    (Hhi : ∀ c ∈ cornerAssigns box dflt Ts, c T = (box T).2 → goalAt l r p c) :
-    ∀ c ∈ cornerAssigns box dflt Ts, goalAt l r p c := by
-  intro c hc
-  obtain ⟨hcin, hcoff⟩ := (mem_cornerAssigns Ts hnodup c).mp hc
-  have hhi_mem : (box T).2 ∈ rigidCorners (box T).1 (box T).2 := by
-    have h := mem_rigidCorners_hi (hboxcons T) (subField_refl (box T).2); rwa [setBase_self] at h
-  -- the upper-pinned corner is again a corner
-  have hc'mem : Function.update c T (box T).2 ∈ cornerAssigns box dflt Ts :=
-    (mem_cornerAssigns Ts hnodup _).mpr ⟨fun U hU => by
-        by_cases hUT : U = T
-        · subst hUT; rw [Function.update_self]; exact hhi_mem
-        · rw [Function.update_of_ne hUT]; exact hcin U hU,
-      fun U hU => by rw [Function.update_of_ne (by rintro rfl; exact hU hT)]; exact hcoff U hU⟩
-  have hGc' : goalAt l r p (Function.update c T (box T).2) :=
-    Hhi _ hc'mem (by rw [Function.update_self])
-  -- transport: the sub side grows to the pinned value, the super side is unchanged
-  have hmono : ∀ β, SubField (c β) (Function.update c T (box T).2 β) := by
-    intro β; by_cases hβ : β = T
-    · rw [hβ, Function.update_self]; exact (mem_rigidCorners (hcin T hT)).2
-    · rw [Function.update_of_ne hβ]; exact subField_refl _
-  show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-  rw [hpindep c hcin]
-  exact subField_trans (rowFieldAt_mono hmono l r) hGc'
-
-/-- **Lower-endpoint cut (fixed box).**  Mirror of `cornerAssigns_pin_hi`: if the sub-row is
-    independent of `T`, checking only the lower-endpoint corners suffices (the super side is monotone). -/
-theorem cornerAssigns_pin_lo (l : Option Label) (r p : Row)
-    (box : Ty_param → FieldDesc × FieldDesc) (dflt : Ty_param → FieldDesc)
-    (Ts : List Ty_param) (hnodup : Ts.Nodup) (T : Ty_param) (hT : T ∈ Ts)
-    (hboxcons : ∀ U, SubField (box U).1 (box U).2)
-    (hrindep : ∀ c : Ty_param → FieldDesc, (∀ U ∈ Ts, c U ∈ rigidCorners (box U).1 (box U).2) →
-       rowFieldAt c l r = rowFieldAt (Function.update c T (box T).1) l r)
-    (Hlo : ∀ c ∈ cornerAssigns box dflt Ts, c T = (box T).1 → goalAt l r p c) :
-    ∀ c ∈ cornerAssigns box dflt Ts, goalAt l r p c := by
-  intro c hc
-  obtain ⟨hcin, hcoff⟩ := (mem_cornerAssigns Ts hnodup c).mp hc
-  have hlo_mem : (box T).1 ∈ rigidCorners (box T).1 (box T).2 := by
-    have h := mem_rigidCorners_lo (subField_refl (box T).1) (hboxcons T); rwa [setBase_self] at h
-  have hc'mem : Function.update c T (box T).1 ∈ cornerAssigns box dflt Ts :=
-    (mem_cornerAssigns Ts hnodup _).mpr ⟨fun U hU => by
-        by_cases hUT : U = T
-        · subst hUT; rw [Function.update_self]; exact hlo_mem
-        · rw [Function.update_of_ne hUT]; exact hcin U hU,
-      fun U hU => by rw [Function.update_of_ne (by rintro rfl; exact hU hT)]; exact hcoff U hU⟩
-  have hGc' : goalAt l r p (Function.update c T (box T).1) :=
-    Hlo _ hc'mem (by rw [Function.update_self])
-  have hmono : ∀ β, SubField (Function.update c T (box T).1 β) (c β) := by
-    intro β; by_cases hβ : β = T
-    · rw [hβ, Function.update_self]; exact (mem_rigidCorners (hcin T hT)).1
-    · rw [Function.update_of_ne hβ]; exact subField_refl _
-  show SubField (rowFieldAt c l r) (rowFieldAt c l p)
-  rw [hrindep c hcin]
-  exact subField_trans hGc' (rowFieldAt_mono hmono l p)
-
-/-- Non-liveness discharges the super-side independence: `T` not live in the super-row leaves its field
-    unchanged by any move at `T` (`rowFieldAt_liveAt_irrel`).  This is the free-single-side `[upper]`
-    cut, fixed-box form. -/
-theorem cornerAssigns_pin_hi_notLive (l : Option Label) (r p : Row)
-    (box : Ty_param → FieldDesc × FieldDesc) (dflt : Ty_param → FieldDesc)
-    (Ts : List Ty_param) (hnodup : Ts.Nodup) (T : Ty_param) (hT : T ∈ Ts)
-    (hboxcons : ∀ U, SubField (box U).1 (box U).2)
-    (hflatp : RowNoNested p) (hlivep : ¬ RowLiveAt l T p)
-    (Hhi : ∀ c ∈ cornerAssigns box dflt Ts, c T = (box T).2 → goalAt l r p c) :
-    ∀ c ∈ cornerAssigns box dflt Ts, goalAt l r p c :=
-  cornerAssigns_pin_hi l r p box dflt Ts hnodup T hT hboxcons
-    (fun c _ => rowFieldAt_liveAt_irrel (fun β hβ => by rw [Function.update_of_ne hβ]) p hflatp hlivep)
-    Hhi
-
-/-- Masking discharges the super-side independence **unrestricted**: `T` masked in the super-row by a
-    parameter whose *fixed* box upper is `Req` (an always-required masker — no assignment-quantifier,
-    since the box is fixed) leaves the super field unchanged (`rowFieldAt_liveAtR_irrel`).  The masker's
-    required value comes from its box corner (`subField_isReq`).  This is the masking `[upper]` cut, in
-    full — the definite/assignment-dependent split of the coupled case does not arise here. -/
-theorem cornerAssigns_pin_hi_masked (l : Option Label) (r p : Row)
-    (box : Ty_param → FieldDesc × FieldDesc) (dflt : Ty_param → FieldDesc)
-    (Ts : List Ty_param) (hnodup : Ts.Nodup) (T : Ty_param) (hT : T ∈ Ts)
-    (hboxcons : ∀ U, SubField (box U).1 (box U).2)
-    (hflatp : RowNoNested p) (hrelp : ∀ α, rowMentions p α → α ∈ Ts)
-    (hmaskp : ¬ RowLiveAtR (fun u => rowMentions p u ∧ u ≠ T ∧ (box u).2.isReq = true) l T p)
-    (Hhi : ∀ c ∈ cornerAssigns box dflt Ts, c T = (box T).2 → goalAt l r p c) :
-    ∀ c ∈ cornerAssigns box dflt Ts, goalAt l r p c :=
-  cornerAssigns_pin_hi l r p box dflt Ts hnodup T hT hboxcons
-    (fun c hcin => rowFieldAt_liveAtR_irrel _ (fun β hβ => by rw [Function.update_of_ne hβ])
-      (fun u hu => subField_isReq (mem_rigidCorners (hcin u (hrelp u hu.1))).2 hu.2.2)
-      (fun u hu => hu.2.1) p hflatp hmaskp)
-    Hhi
 
 end Splat
