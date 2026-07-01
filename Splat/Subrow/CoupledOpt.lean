@@ -373,6 +373,7 @@ theorem semSubRow_iff_coupledCornersSel (r p : Row) (Γ : TyParamEnv) (Ts : List
     (hr : GroundRow r) (hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ bs, Γ U = some bs) (hTs_all : ∀ α b, Γ α = some b → α ∈ Ts)
     (hground : ∀ T b, Γ T = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
+    (hnb : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.lower) ∧ NotBotRow (rowOfBase b.upper))
     (hcons : ∀ (l : Option Label) (U : Ty_param) (acc' : Ty_param → FieldDesc),
       SubBase (fieldBoundsAt Γ acc' l U).1.base (fieldBoundsAt Γ acc' l U).2.base)
     (hconsist : ∀ T b, Γ T = some b → ∀ ρ,
@@ -390,7 +391,7 @@ theorem semSubRow_iff_coupledCornersSel (r p : Row) (Γ : TyParamEnv) (Ts : List
           SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p) := by
   -- full-enumeration characterization, then swap the full check for the selected one at each label
   refine (semSubRow_iff_coupledCorners r p Γ Ts dflt lf hnodup htopo hclosed hr hp hdecl hTs_all
-    hground hcons hconsist hdflt hrelr hrelp hlf).trans ?_
+    hground hnb hcons hconsist hdflt hrelr hrelp hlf).trans ?_
   refine forall_congr' (fun l₀ => imp_congr_right (fun hl₀ => ?_))
   -- the seed-required invariant is vacuous at the full list: every mentioned parameter is in `Ts`
   exact (goalcheck_sel_iff Γ (some l₀) r p (selAt (some l₀)) (hboxcons (some l₀)) Ts hnodup htopo
@@ -469,6 +470,7 @@ theorem semSubRow_iff_cornersFor (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_par
     (hr : GroundRow r) (hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ bs, Γ U = some bs) (hTs_all : ∀ α b, Γ α = some b → α ∈ Ts)
     (hground : ∀ T b, Γ T = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
+    (hnb : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.lower) ∧ NotBotRow (rowOfBase b.upper))
     (hcons : ∀ (l : Option Label) (U : Ty_param) (acc' : Ty_param → FieldDesc),
       SubBase (fieldBoundsAt Γ acc' l U).1.base (fieldBoundsAt Γ acc' l U).2.base)
     (hconsist : ∀ T b, Γ T = some b → ∀ ρ,
@@ -484,7 +486,7 @@ theorem semSubRow_iff_cornersFor (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_par
         ∀ c ∈ coupledCornerAssignsSel Γ (some l₀) (cornersFor Γ r p Ts (some l₀)) Ts dflt,
           SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p) :=
   semSubRow_iff_coupledCornersSel r p Γ Ts (fun l => cornersFor Γ r p Ts l) dflt lf
-    hnodup htopo hclosed hr hp hdecl hTs_all hground hcons hconsist hdflt hrelr hrelp hlf hboxcons
+    hnodup htopo hclosed hr hp hdecl hTs_all hground hnb hcons hconsist hdflt hrelr hrelp hlf hboxcons
     (fun l₀ _ T _ => cornersFor_adequate Γ r p Ts (some l₀) hflatr hflatp T)
 
 

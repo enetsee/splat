@@ -28,7 +28,7 @@ namespace Splat
     The box is evaluated under `ρ` (coupled); the topological, `ρ`-independent enumeration is layered
     on separately. -/
 theorem semSubRow_of_boxCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_param)
-    (hnodup : Ts.Nodup) (hr : GroundRow r) (hp : GroundRow p)
+    (hnodup : Ts.Nodup) (_hr : GroundRow r) (_hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ b, Γ U = some b ∧
       GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
     (hcheck : ∀ ρ, Compatible ρ Γ → ∀ l₀ : Label, ∀ g' : Ty_param → FieldDesc,
@@ -42,18 +42,15 @@ theorem semSubRow_of_boxCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_para
     SemSubRow r p Γ := by
   rw [semSubRow_iff_perLabel]
   intro ρ hc l₀
-  -- bridge `proj ∘ evalRow` to the symbolic projection at `some l₀` (the rows are `Ground`)
-  show SubField (projOpt (evalRow ρ r) (some l₀)) (projOpt (evalRow ρ p) (some l₀))
-  rw [← rowFieldAt_eval_ground ρ (some l₀) hc.1 r hr,
-      ← rowFieldAt_eval_ground ρ (some l₀) hc.1 p hp]
+  -- the per-label goal is already the symbolic projection at `some l₀` — no bridge needed
   -- peel every `Ts`-parameter over its coupled box, evaluated at the real assignment
   refine peel_all (some l₀) r p (fieldBoundsAt Γ (gOf ρ (some l₀)) (some l₀)) Ts hnodup
     (gOf ρ (some l₀)) ?hbox ?hchk
   case hbox =>
     -- the real assignment lies in each coupled box (`inBox_of_compatible`)
     intro T hT
-    obtain ⟨b, hb, hlg, hhg⟩ := hdecl T hT
-    have hbox := inBox_of_compatible ρ Γ hc (some l₀) T b hb hlg hhg
+    obtain ⟨b, hb, _, _⟩ := hdecl T hT
+    have hbox := inBox_of_compatible ρ Γ hc l₀ T b hb
     simp only [fieldBoundsAt, hb]
     exact hbox
   case hchk =>

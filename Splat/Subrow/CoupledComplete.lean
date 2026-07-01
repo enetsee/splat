@@ -14,13 +14,169 @@ row mentions — absent from the redo so far), then the builder and the complete
 namespace Splat
 
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 57. Evaluation congruence for ground rows                                                    -/
+/- ## 57a. The opt-only collapse (witness reconstruction only)                                     -/
 /- ---------------------------------------------------------------------------------------------- -/
 
-/- `evalRow ρ r` reads `ρ` only at the spread parameters `r` mentions — when `r` is `Ground` (inline
-   field bases are rigid-free, so substitution fixes them) and the junk spread arms (union/top/prim)
-   collapse to `emptyRow` regardless of `ρ`.  Mutual induction over the splat structure, on the
-   *collapsed* substitution (so the junk arms need no agreement). -/
+/- To *build* the completeness witness we must reconstruct a parameter's (non-bottom) upper-bound
+   row as a concrete `SimpleRow`, so that one field can be overridden at the failing label.  The
+   collapse folds `mergeSimple` (rightmost-wins) over a rigid-free-substituted splat, exactly as the
+   per-label `rowFieldAt` folds `mergeField`.  Bottom has no opt-only simple-row form, so the `.bot`
+   arm returns the junk `emptyRow`; the collapse is only ever *used* on non-bottom rows (the
+   `NotBotRow`/`NotBotEnv` conditions), where the `bridge` below makes it faithful. -/
+mutual
+  def collapseRow : Row → SimpleRow
+    | .simple fs u => normalize fs u
+    | .splat es    => collapseSplat es
+  def collapseSplat : List SplatElem → SimpleRow
+    | []      => emptyRow
+    | e :: es => collapseFold es (collapseElem e)
+  def collapseFold : List SplatElem → SimpleRow → SimpleRow
+    | [],      acc => acc
+    | e :: es, acc => collapseFold es (mergeSimple acc (collapseElem e))
+  def collapseElem : SplatElem → SimpleRow
+    | .spread b => collapseBase b
+  def collapseBase : Base → SimpleRow
+    | .shape r   => collapseRow r
+    | .bot       => emptyRow    -- bottom has no opt-only simple-row form (junk; `NotBot` rules out)
+    | .top       => emptyRow
+    | .prim _    => emptyRow
+    | .union _ _ => emptyRow
+    | .rigid _   => emptyRow
+end
+
+/-- Evaluate a row to a simple row under a ground instantiation: substitute then collapse. -/
+def evalRow (ρ : GEnv) (r : Row) : SimpleRow := collapseRow (substRow ρ r)
+
+/- The literal (pre-substitution) *non-bottom* condition: no reachable `spread .bot`.  A `.rigid` is
+   non-bottom literally (its value is supplied by the env, guarded separately by `NotBotEnv`). -/
+mutual
+  def NotBotBase : Base → Prop
+    | .bot     => False
+    | .shape r => NotBotRow r
+    | _        => True
+  def NotBotRow : Row → Prop
+    | .simple _ _ => True
+    | .splat es   => NotBotElems es
+  def NotBotElems : List SplatElem → Prop
+    | []      => True
+    | e :: es => NotBotElem e ∧ NotBotElems es
+  def NotBotElem : SplatElem → Prop
+    | .spread b => NotBotBase b
+end
+
+/-- An instantiation is `NotBotEnv` when every parameter collapses to a non-bottom base. -/
+def NotBotEnv (ρ : GEnv) : Prop := ∀ α, NotBotBase (ρ α)
+
+/-- `projOpt` distributes over `mergeSimple` at an optional label (`none` is the merged unknown;
+    `some l` is `proj_mergeSimple`). -/
+theorem projOpt_mergeSimple (a b : SimpleRow) (l : Option Label) :
+    projOpt (mergeSimple a b) l = mergeField (projOpt a l) (projOpt b l) := by
+  cases l with
+  | none     => rfl
+  | some lbl => exact proj_mergeSimple a b lbl
+
+/- ---------------------------------------------------------------------------------------------- -/
+/- ## 57b. The bridge: the collapse's projection equals the per-label field                        -/
+/- ---------------------------------------------------------------------------------------------- -/
+
+/- **Ground-base bridge.**  A non-bottom *ground* base projects (via collapse) to its per-label
+   field, resolved by the dummy assignment `gOf` uses.  (`.rigid` maps both sides to `.opt .bot`.) -/
+mutual
+  theorem projOpt_collapseBase (l : Option Label) :
+      ∀ b : Base, NotBotBase b → projOpt (collapseBase b) l = baseFieldAt (fun _ => .opt .bot) l b
+    | .bot,       h => absurd h (by simp [NotBotBase])
+    | .top,       _ => by cases l <;> rfl
+    | .prim _,    _ => by cases l <;> rfl
+    | .union _ _, _ => by cases l <;> rfl
+    | .rigid _,   _ => by cases l <;> rfl
+    | .shape (.simple _ _), _ => by cases l <;> rfl
+    | .shape (.splat es), h => projOpt_collapseSplat l es h
+
+  theorem projOpt_collapseSplat (l : Option Label) :
+      ∀ es : List SplatElem, NotBotElems es →
+        projOpt (collapseSplat es) l = splatFieldAt (fun _ => .opt .bot) l es
+    | [],      _ => by cases l <;> rfl
+    | e :: es, h =>
+        projOpt_collapseFold l es h.2 (collapseElem e) (elemFieldAt (fun _ => .opt .bot) l e)
+          (by cases e with | spread b => exact projOpt_collapseBase l b h.1)
+
+  theorem projOpt_collapseFold (l : Option Label) :
+      ∀ (es : List SplatElem), NotBotElems es → ∀ (accS : SimpleRow) (accF : FieldDesc),
+        projOpt accS l = accF →
+        projOpt (collapseFold es accS) l = splatFoldAt (fun _ => .opt .bot) l es accF
+    | [],      _, _,    _,    hinv => hinv
+    | e :: es, h, accS, accF, hinv =>
+        projOpt_collapseFold l es h.2 (mergeSimple accS (collapseElem e))
+          (mergeField accF (elemFieldAt (fun _ => .opt .bot) l e))
+          (by rw [projOpt_mergeSimple, hinv]
+              exact congrArg (mergeField accF)
+                (by cases e with | spread b => exact projOpt_collapseBase l b h.1))
+end
+
+/- **The substitution bridge.**  For a `Ground`, literally-non-bottom row under a `NotBotEnv`
+   instantiation, the collapse of the substituted row projects to the per-label field with the
+   parameters resolved by `gOf ρ l`.  At a `.rigid`, the substituted base `ρ α` is ground and
+   non-bottom, so the ground-base bridge (with `gOf`'s dummy) closes it. -/
+mutual
+  theorem projOpt_collapseBase_subst (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Option Label) :
+      ∀ b : Base, GroundSpread b → NotBotBase b →
+        projOpt (collapseBase (substBase ρ b)) l = baseFieldAt (gOf ρ l) l b
+    | .rigid α, _, _ => by
+        show projOpt (collapseBase (ρ α)) l = gOf ρ l α
+        exact projOpt_collapseBase l (ρ α) (hρ α)
+    | .bot,       _, h => absurd h (by simp [NotBotBase])
+    | .top,       _, _ => by cases l <;> rfl
+    | .prim _,    _, _ => by cases l <;> rfl
+    | .union _ _, _, _ => by cases l <;> rfl
+    | .shape (.simple fs u), hg, _ => by
+        show projOpt (normalize (substFields ρ fs) (substBase ρ u)) l = projOpt (normalize fs u) l
+        rw [substFields_fixed ρ hg.1, hg.2 ρ]
+    | .shape (.splat es), hg, hnb => projOpt_collapseSplat_subst ρ hρ l es hg hnb
+
+  theorem projOpt_collapseElem_subst (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Option Label) :
+      ∀ e : SplatElem, GroundElem e → NotBotElem e →
+        projOpt (collapseElem (substElem ρ e)) l = elemFieldAt (gOf ρ l) l e
+    | .spread b, hg, hnb => projOpt_collapseBase_subst ρ hρ l b hg hnb
+
+  theorem projOpt_collapseSplat_subst (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Option Label) :
+      ∀ es : List SplatElem, GroundElems es → NotBotElems es →
+        projOpt (collapseSplat (substElems ρ es)) l = splatFieldAt (gOf ρ l) l es
+    | [],      _,  _   => by cases l <;> rfl
+    | e :: es, hg, hnb =>
+        projOpt_collapseFold_subst ρ hρ l es hg.2 hnb.2
+          (collapseElem (substElem ρ e)) (elemFieldAt (gOf ρ l) l e)
+          (projOpt_collapseElem_subst ρ hρ l e hg.1 hnb.1)
+
+  theorem projOpt_collapseFold_subst (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Option Label) :
+      ∀ (es : List SplatElem), GroundElems es → NotBotElems es →
+        ∀ (accS : SimpleRow) (accF : FieldDesc), projOpt accS l = accF →
+        projOpt (collapseFold (substElems ρ es) accS) l = splatFoldAt (gOf ρ l) l es accF
+    | [],      _,  _,   _,    _,    hinv => hinv
+    | e :: es, hg, hnb, accS, accF, hinv =>
+        projOpt_collapseFold_subst ρ hρ l es hg.2 hnb.2
+          (mergeSimple accS (collapseElem (substElem ρ e)))
+          (mergeField accF (elemFieldAt (gOf ρ l) l e))
+          (by rw [projOpt_mergeSimple, hinv, projOpt_collapseElem_subst ρ hρ l e hg.1 hnb.1])
+end
+
+/-- The **bridge** (dispatcher): the collapse of a `Ground`, non-bottom row projects to its per-label
+    field under `gOf ρ l`. -/
+theorem projOpt_evalRow (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Option Label) :
+    ∀ r : Row, GroundRow r → NotBotRow r →
+      projOpt (evalRow ρ r) l = rowFieldAt (gOf ρ l) l r
+  | .simple fs u, hg, _ => by
+      show projOpt (normalize (substFields ρ fs) (substBase ρ u)) l = projOpt (normalize fs u) l
+      rw [substFields_fixed ρ hg.1, hg.2 ρ]
+  | .splat es, hg, hnb => projOpt_collapseSplat_subst ρ hρ l es hg hnb
+
+/-- The bridge at an ordinary label. -/
+theorem proj_evalRow (ρ : GEnv) (hρ : NotBotEnv ρ) (l : Label) (r : Row)
+    (hg : GroundRow r) (hnb : NotBotRow r) :
+    proj (evalRow ρ r) l = rowFieldAt (gOf ρ (some l)) (some l) r :=
+  projOpt_evalRow ρ hρ (some l) r hg hnb
+
+/- **Evaluation congruence.**  The collapse reads `ρ` only at the parameters the row mentions (for a
+   `Ground` row); the junk arms are `ρ`-independent. -/
 mutual
   theorem collapseBase_substBase_congr {ρ ρ' : GEnv} :
       ∀ b : Base, GroundSpread b → (∀ α, baseMentions b α → ρ α = ρ' α) →
@@ -32,11 +188,10 @@ mutual
     | .prim _,               _,  _ => rfl
     | .union _ _,            _,  _ => rfl
     | .shape (.simple fs u), hg, _ => by
-        show collapseRow (.simple (substFields ρ fs) (substField ρ u))
-           = collapseRow (.simple (substFields ρ' fs) (substField ρ' u))
+        show collapseRow (.simple (substFields ρ fs) (substBase ρ u))
+           = collapseRow (.simple (substFields ρ' fs) (substBase ρ' u))
         rw [substFields_fixed ρ hg.1, substFields_fixed ρ' hg.1, hg.2 ρ, hg.2 ρ']
-    | .shape (.splat es),    hg, h =>
-        collapseSplat_substElems_congr es hg h
+    | .shape (.splat es),    hg, h => collapseSplat_substElems_congr es hg h
 
   theorem collapseElem_substElem_congr {ρ ρ' : GEnv} :
       ∀ e : SplatElem, GroundElem e → (∀ α, elemMentions e α → ρ α = ρ' α) →
@@ -64,14 +219,13 @@ mutual
           (by rw [hacc, collapseElem_substElem_congr e hg.1 (fun α ha => h α (Or.inl ha))])
 end
 
-/-- **Evaluation congruence (ground rows).**  `evalRow` reads `ρ` only at the parameters the row
-    mentions. -/
+/-- **Evaluation congruence (ground rows).** -/
 theorem evalRow_congr {ρ ρ' : GEnv} (r : Row) (hg : GroundRow r)
     (h : ∀ α, rowMentions r α → ρ α = ρ' α) : evalRow ρ r = evalRow ρ' r := by
   cases r with
   | simple fs u =>
-      show collapseRow (.simple (substFields ρ fs) (substField ρ u))
-         = collapseRow (.simple (substFields ρ' fs) (substField ρ' u))
+      show collapseRow (.simple (substFields ρ fs) (substBase ρ u))
+         = collapseRow (.simple (substFields ρ' fs) (substBase ρ' u))
       rw [substFields_fixed ρ hg.1, substFields_fixed ρ' hg.1, hg.2 ρ, hg.2 ρ']
   | splat es => exact collapseSplat_substElems_congr es hg h
 
@@ -83,7 +237,7 @@ theorem evalRow_congr {ρ ρ' : GEnv} (r : Row) (hg : GroundRow r)
 def ubRow (Γ : TyParamEnv) (T : Ty_param) : Row :=
   match Γ T with
   | some b => rowOfBase b.upper
-  | none   => .simple [] (.opt .top)
+  | none   => .simple [] .top
 
 /-- The upper-bound row mentions only the parameters `T` depends on. -/
 theorem rowMentions_ubRow {Γ : TyParamEnv} {T α : Ty_param} (h : rowMentions (ubRow Γ T) α) :
@@ -151,101 +305,31 @@ theorem buildEnv_self (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDe
             (fun U' hU' => hground U' (List.mem_cons_of_mem _ hU')) _ T hTUs]
 
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 59. The witness is closed (ground)                                                           -/
+/- ## 59. The witness is non-bottom; merge preserves rigid-freeness                                 -/
 /- ---------------------------------------------------------------------------------------------- -/
-
-/-- A simple row whose known fields and `unknown` are all rigid-free (substitution fixes it). -/
-def RigidFreeSimple (s : SimpleRow) : Prop := GroundFields s.known ∧ RigidFreeField s.unknown
-
-/-- An instantiation each of whose collapsed rows is rigid-free. -/
-def GroundEnv (ρ : GEnv) : Prop := ∀ α, RigidFreeSimple (collapseBase (ρ α))
 
 /-- `mergeField` preserves rigid-freeness (`substField` is a `mergeField` homomorphism). -/
 theorem mergeField_rigidFree {a b : FieldDesc} (ha : RigidFreeField a) (hb : RigidFreeField b) :
     RigidFreeField (mergeField a b) := by
   intro ρ'; rw [substField_mergeField, ha ρ', hb ρ']
 
-/-- `mergeSimple` preserves rigid-freeness. -/
-theorem mergeSimple_ground {a b : SimpleRow} (ha : RigidFreeSimple a) (hb : RigidFreeSimple b) :
-    RigidFreeSimple (mergeSimple a b) := by
-  refine ⟨?_, mergeField_rigidFree ha.2 hb.2⟩
-  apply groundFields_map
-  intro l
-  exact mergeField_rigidFree (rigidFreeField_proj ha.1 ha.2 l) (rigidFreeField_proj hb.1 hb.2 l)
+/-- Every `witnessBase` is a *simple-row shape*, hence non-bottom. -/
+theorem notBotBase_witnessBase (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDesc) (ρ : GEnv)
+    (T : Ty_param) : NotBotBase (witnessBase Γ l₀ c ρ T) := by
+  unfold witnessBase; exact trivial
 
-/- `evalRow` of a `Ground` row under a `GroundEnv` is rigid-free: inline simple rows are fixed
-   (`Ground`), spread parameters contribute the env's (rigid-free) collapsed rows, the junk arms give
-   `emptyRow`/`botRow`, and the fold preserves rigid-freeness (`mergeSimple_ground`). -/
-mutual
-  theorem collapseBase_substBase_ground {ρ : GEnv} (hρ : GroundEnv ρ) :
-      ∀ b : Base, GroundSpread b → RigidFreeSimple (collapseBase (substBase ρ b))
-    | .rigid β,              _  => hρ β
-    | .bot,                  _  => ⟨trivial, fun _ => rfl⟩
-    | .top,                  _  => ⟨trivial, fun _ => rfl⟩
-    | .prim _,               _  => ⟨trivial, fun _ => rfl⟩
-    | .union _ _,            _  => ⟨trivial, fun _ => rfl⟩
-    | .shape (.simple fs u), hg => by
-        show RigidFreeSimple (collapseRow (.simple (substFields ρ fs) (substField ρ u)))
-        rw [substFields_fixed ρ hg.1, hg.2 ρ]
-        exact ⟨groundFields_normalize hg.1 hg.2, hg.2⟩
-    | .shape (.splat es),    hg => collapseSplat_substElems_ground hρ es hg
-
-  theorem collapseElem_substElem_ground {ρ : GEnv} (hρ : GroundEnv ρ) :
-      ∀ e : SplatElem, GroundElem e → RigidFreeSimple (collapseElem (substElem ρ e))
-    | .spread b, hg => collapseBase_substBase_ground hρ b hg
-
-  theorem collapseSplat_substElems_ground {ρ : GEnv} (hρ : GroundEnv ρ) :
-      ∀ es : List SplatElem, GroundElems es → RigidFreeSimple (collapseSplat (substElems ρ es))
-    | [],      _  => ⟨trivial, fun _ => rfl⟩
-    | e :: es, hg =>
-        collapseFold_substElems_ground hρ es hg.2 (collapseElem (substElem ρ e))
-          (collapseElem_substElem_ground hρ e hg.1)
-
-  theorem collapseFold_substElems_ground {ρ : GEnv} (hρ : GroundEnv ρ) :
-      ∀ (es : List SplatElem), GroundElems es → ∀ (acc : SimpleRow), RigidFreeSimple acc →
-        RigidFreeSimple (collapseFold (substElems ρ es) acc)
-    | [],      _,  _,   hacc => hacc
-    | e :: es, hg, acc, hacc =>
-        collapseFold_substElems_ground hρ es hg.2 (mergeSimple acc (collapseElem (substElem ρ e)))
-          (mergeSimple_ground hacc (collapseElem_substElem_ground hρ e hg.1))
-end
-
-/-- **Evaluation of a ground row is rigid-free.** -/
-theorem evalRow_ground {ρ : GEnv} (hρ : GroundEnv ρ) (r : Row) (hg : GroundRow r) :
-    RigidFreeSimple (evalRow ρ r) := by
-  cases r with
-  | simple fs u =>
-      show RigidFreeSimple (collapseRow (.simple (substFields ρ fs) (substField ρ u)))
-      rw [substFields_fixed ρ hg.1, hg.2 ρ]
-      exact ⟨groundFields_normalize hg.1 hg.2, hg.2⟩
-  | splat es => exact collapseSplat_substElems_ground hρ es hg
-
-/-- **The builder preserves `GroundEnv`** — each step's witness collapses to `rowUpdate` of a
-    rigid-free evaluated bound (`evalRow_ground`) with a rigid-free corner. -/
-theorem buildEnv_ground (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDesc) :
-    ∀ (Ts : List Ty_param), (∀ U ∈ Ts, RigidFreeField (c U)) → (∀ U ∈ Ts, GroundRow (ubRow Γ U)) →
-      ∀ (ρ : GEnv), GroundEnv ρ → GroundEnv (buildEnv Γ l₀ c Ts ρ)
-  | [],      _,   _,       ρ, hρ => hρ
-  | T :: Ts, hcg, hground, ρ, hρ => by
-    rw [buildEnv_cons]
-    refine buildEnv_ground Γ l₀ c Ts (fun U hU => hcg U (List.mem_cons_of_mem _ hU))
-      (fun U hU => hground U (List.mem_cons_of_mem _ hU)) _ ?_
-    -- the updated env is still `GroundEnv`: at `T`, the witness collapses to a rigid-free row
-    intro α
-    by_cases hα : α = T
-    · subst hα
-      rw [Function.update_self, collapseBase_witnessBase]
-      have hUb := evalRow_ground hρ (ubRow Γ α) (hground α List.mem_cons_self)
-      exact ⟨groundFields_normalize ⟨hcg α List.mem_cons_self, hUb.1⟩ hUb.2, hUb.2⟩
-    · rw [Function.update_of_ne hα]; exact hρ α
-
-/-- **The builder is `Closed`.** -/
-theorem closed_buildEnv (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDesc) (Ts : List Ty_param)
-    (hcg : ∀ U ∈ Ts, RigidFreeField (c U)) (hground : ∀ U ∈ Ts, GroundRow (ubRow Γ U))
-    (ρ : GEnv) (hρ : GroundEnv ρ) : Closed (buildEnv Γ l₀ c Ts ρ) := by
-  intro α
-  exact substSimple_fixed _ (buildEnv_ground Γ l₀ c Ts hcg hground ρ hρ α).1
-    (buildEnv_ground Γ l₀ c Ts hcg hground ρ hρ α).2
+/-- **The builder preserves `NotBotEnv`** — each parameter it touches becomes a (non-bottom)
+    simple-row shape; the rest keep `ρ`'s value. -/
+theorem notBotEnv_buildEnv (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDesc) :
+    ∀ (Ts : List Ty_param) (ρ : GEnv), NotBotEnv ρ → NotBotEnv (buildEnv Γ l₀ c Ts ρ)
+  | [],      ρ, hρ => hρ
+  | T :: Ts, ρ, hρ => by
+      rw [buildEnv_cons]
+      refine notBotEnv_buildEnv Γ l₀ c Ts _ ?_
+      intro α
+      by_cases hα : α = T
+      · rw [hα, Function.update_self]; exact notBotBase_witnessBase Γ l₀ c ρ T
+      · rw [Function.update_of_ne hα]; exact hρ α
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 60. Coupled completeness                                                                     -/
@@ -254,23 +338,28 @@ theorem closed_buildEnv (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → Field
 /-- The witness realizes the corner: its field at `l₀` for a `Ts`-parameter is exactly `c T`. -/
 theorem gOf_buildEnv (Γ : TyParamEnv) (l₀ : Label) (c : Ty_param → FieldDesc) (Ts : List Ty_param)
     (hnodup : Ts.Nodup) (htopo : TopoSorted Γ Ts) (hground : ∀ U ∈ Ts, GroundRow (ubRow Γ U))
-    (ρ : GEnv) {T : Ty_param} (hT : T ∈ Ts) :
+    (ρ : GEnv) (hnbρ : NotBotEnv (buildEnv Γ l₀ c Ts ρ)) {T : Ty_param} (hT : T ∈ Ts) :
     gOf (buildEnv Γ l₀ c Ts ρ) (some l₀) T = c T := by
+  show baseFieldAt (fun _ => .opt .bot) (some l₀) (buildEnv Γ l₀ c Ts ρ T) = c T
+  rw [← projOpt_collapseBase (some l₀) _ (hnbρ T)]
   show proj (collapseBase (buildEnv Γ l₀ c Ts ρ T)) l₀ = c T
   rw [buildEnv_self Γ l₀ c Ts hnodup htopo hground ρ T hT, proj_rowUpdate, if_pos rfl]
 
-/-- **Coupled completeness.**  For `Ground` rows and bounds, `SemSubRow` forces the per-label goal at a
-    corner `c` that lies (at `l₀`) in each parameter's coupled box.  Realize `c` by the topological
-    `buildEnv` witness — `Compatible` (Closed by §59; upper bound by `rowUpdate_le`, lower bound by the
-    `l₀`-override + bound consistency `hconsist`, the box-under-witness reconciled to box@`c` by
-    `rowFieldAt_eval_ground` + `gOf_buildEnv`) — then read `SemSubRow` off at `l₀`. -/
+/-- **Coupled completeness.**  For `Ground`, non-bottom rows and non-bottom bounds, `SemSubRow`
+    forces the per-label goal at a corner `c` that lies (at `l₀`) in each parameter's coupled box.
+    Realize `c` by the topological `buildEnv` witness — every witness base is a (non-bottom)
+    simple-row shape (`notBotEnv_buildEnv`), so the collapse-projection bridge (`proj_evalRow`)
+    applies; `Compatible` follows (upper bound by `rowUpdate` refinement at `l₀`, lower elsewhere by
+    consistency `hconsist`) — then read `SemSubRow` off at `l₀` and rewrite by relevance
+    (`rowFieldAt_congr` + `gOf_buildEnv`). -/
 theorem subrow_corner_complete_coupled (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_param) (l₀ : Label)
     (c : Ty_param → FieldDesc) (hnodup : Ts.Nodup) (htopo : TopoSorted Γ Ts) (hclosed : BoundClosed Γ Ts)
-    (hr : GroundRow r) (hp : GroundRow p)
+    (_hr : GroundRow r) (_hp : GroundRow p)
     (hTs_all : ∀ α b, Γ α = some b → α ∈ Ts)
     (hub_ground : ∀ U ∈ Ts, GroundRow (ubRow Γ U))
     (hlb_ground : ∀ T b, Γ T = some b → GroundRow (rowOfBase b.lower))
-    (hcg : ∀ U ∈ Ts, RigidFreeField (c U))
+    (hnb_l : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.lower))
+    (hnb_u : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.upper))
     (hconsist : ∀ T b, Γ T = some b → ∀ ρ,
       SubField_row (evalRow ρ (rowOfBase b.lower)) (evalRow ρ (rowOfBase b.upper)))
     (hcbox : ∀ T b, Γ T = some b →
@@ -279,17 +368,16 @@ theorem subrow_corner_complete_coupled (r p : Row) (Γ : TyParamEnv) (Ts : List 
     (hrelr : ∀ α, rowMentions r α → α ∈ Ts) (hrelp : ∀ α, rowMentions p α → α ∈ Ts)
     (hsem : SemSubRow r p Γ) :
     SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p) := by
-  set ρc : GEnv := buildEnv Γ l₀ c Ts (fun _ => .shape (.simple [] (.opt .bot))) with hρc
-  have hbaseground : GroundEnv (fun _ => .shape (.simple [] (.opt .bot))) := fun _ => ⟨trivial, fun _ => rfl⟩
-  have hclosedρ : Closed ρc := closed_buildEnv Γ l₀ c Ts hcg hub_ground _ hbaseground
-  have hgOf : ∀ T ∈ Ts, gOf ρc (some l₀) T = c T :=
-    fun T hT => gOf_buildEnv Γ l₀ c Ts hnodup htopo hub_ground _ hT
-  -- the witness's projection of a ground, `Ts`-mentioning row at `l₀` equals `rowFieldAt c`
-  have hbridge : ∀ bd : Row, GroundRow bd → (∀ α, rowMentions bd α → α ∈ Ts) →
+  set ρc : GEnv := buildEnv Γ l₀ c Ts (fun _ => .shape (.simple [] .bot)) with hρc
+  have hnbρ : NotBotEnv ρc := by
+    rw [hρc]; exact notBotEnv_buildEnv Γ l₀ c Ts _ (fun _ => trivial)
+  have hgOf : ∀ T ∈ Ts, gOf ρc (some l₀) T = c T := by
+    intro T hT; rw [hρc]; exact gOf_buildEnv Γ l₀ c Ts hnodup htopo hub_ground _ (hρc ▸ hnbρ) hT
+  -- the witness's projection of a ground, non-bottom, `Ts`-mentioning row at `l₀` equals `rowFieldAt c`
+  have hbridge : ∀ bd : Row, GroundRow bd → NotBotRow bd → (∀ α, rowMentions bd α → α ∈ Ts) →
       proj (evalRow ρc bd) l₀ = rowFieldAt c (some l₀) bd := by
-    intro bd hbdg hbdrel
-    show projOpt (evalRow ρc bd) (some l₀) = rowFieldAt c (some l₀) bd
-    rw [← rowFieldAt_eval_ground ρc (some l₀) hclosedρ bd hbdg]
+    intro bd hbdg hbdnb hbdrel
+    rw [proj_evalRow ρc hnbρ l₀ bd hbdg hbdnb]
     exact rowFieldAt_congr (some l₀) bd (fun α hα => hgOf α (hbdrel α hα))
   -- bound rows mention only `Ts` (`BoundClosed`)
   have hboundrel : ∀ T b, Γ T = some b → T ∈ Ts →
@@ -299,44 +387,46 @@ theorem subrow_corner_complete_coupled (r p : Row) (Γ : TyParamEnv) (Ts : List 
                       fun α hα => hclosed T hT α ⟨b, hb, Or.inr hα⟩⟩
   -- the witness is `Compatible`
   have hcompat : Compatible ρc Γ := by
-    refine ⟨hclosedρ, fun T b hb => ?_⟩
+    intro T b hb l
     have hT : T ∈ Ts := hTs_all T b hb
     obtain ⟨hrelL, hrelU⟩ := hboundrel T b hb hT
-    have hself : collapseBase (ρc T) = rowUpdate (evalRow ρc (rowOfBase b.upper)) l₀ (c T) := by
+    have hub_g : GroundRow (rowOfBase b.upper) := by simpa only [ubRow, hb] using hub_ground T hT
+    -- `gOf` at `T`: the upper bound (evaluated under `ρc`), overridden at `l₀`
+    have hgl : gOf ρc (some l) T = proj (rowUpdate (evalRow ρc (rowOfBase b.upper)) l₀ (c T)) l := by
+      show baseFieldAt (fun _ => .opt .bot) (some l) (ρc T) = _
+      rw [← projOpt_collapseBase (some l) _ (hnbρ T)]
+      show proj (collapseBase (ρc T)) l = _
       rw [hρc, buildEnv_self Γ l₀ c Ts hnodup htopo hub_ground _ T hT]
       simp only [ubRow, hb]
-    have hUproj : proj (evalRow ρc (rowOfBase b.upper)) l₀ = rowFieldAt c (some l₀) (rowOfBase b.upper) :=
-      hbridge _ (by simpa only [ubRow, hb] using hub_ground T hT) hrelU
-    have hLproj : proj (evalRow ρc (rowOfBase b.lower)) l₀ = rowFieldAt c (some l₀) (rowOfBase b.lower) :=
-      hbridge _ (hlb_ground T b hb) hrelL
+    show SubField (rowFieldAt (gOf ρc (some l)) (some l) (rowOfBase b.lower)) (gOf ρc (some l) T) ∧
+         SubField (gOf ρc (some l) T) (rowFieldAt (gOf ρc (some l)) (some l) (rowOfBase b.upper))
+    rw [← proj_evalRow ρc hnbρ l (rowOfBase b.lower) (hlb_ground T b hb) (hnb_l T b hb),
+        ← proj_evalRow ρc hnbρ l (rowOfBase b.upper) hub_g (hnb_u T b hb), hgl, proj_rowUpdate]
     obtain ⟨hb1, hb2⟩ := hcbox T b hb
-    refine ⟨?_, ?_⟩
-    · -- lower bound: at `l₀` by box-membership, elsewhere by consistency
-      rw [hself]
-      apply SubField_row.mk
-      intro l
-      rw [proj_rowUpdate]
-      by_cases hl : l = l₀
-      · subst hl; rw [if_pos rfl, hLproj]; exact hb1
-      · rw [if_neg hl]; exact (hconsist T b hb ρc).at l
-    · -- upper bound: `rowUpdate ≤` since `c T` refines the upper field at `l₀`
-      rw [hself]
-      apply rowUpdate_le
-      rw [hUproj]; exact hb2
-  -- read `SemSubRow` off at `l₀`, then bridge both projections to `rowFieldAt c`
-  have key := (hsem ρc hcompat).at l₀
-  rw [hbridge r hr hrelr, hbridge p hp hrelp] at key
+    by_cases hl : l = l₀
+    · subst hl
+      rw [if_pos rfl, hbridge (rowOfBase b.lower) (hlb_ground T b hb) (hnb_l T b hb) hrelL,
+          hbridge (rowOfBase b.upper) hub_g (hnb_u T b hb) hrelU]
+      exact ⟨hb1, hb2⟩
+    · rw [if_neg hl]
+      exact ⟨(hconsist T b hb ρc).at l, subField_refl _⟩
+  -- read `SemSubRow` off at `l₀`, then rewrite both per-label fields to `rowFieldAt c` by relevance
+  have key := hsem ρc hcompat l₀
+  show SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p)
+  rw [← rowFieldAt_congr (some l₀) r (fun α hα => hgOf α (hrelr α hα)),
+      ← rowFieldAt_congr (some l₀) p (fun α hα => hgOf α (hrelp α hα))]
   exact key
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 61. The per-label field of a ground row under a rigid-free assignment is rigid-free           -/
 /- ---------------------------------------------------------------------------------------------- -/
 
-/-- Projecting a row with rigid-free known fields and `unknown` gives a rigid-free field. -/
-theorem projOpt_rigidFree {R : SimpleRow} (hk : GroundFields R.known) (hu : RigidFreeField R.unknown)
+/-- Projecting a row with rigid-free known fields and rigid-free `unknown` base gives a rigid-free
+    field. -/
+theorem projOpt_rigidFree {R : SimpleRow} (hk : GroundFields R.known) (hu : RigidFreeBase R.unknown)
     (l : Option Label) : RigidFreeField (projOpt R l) := by
   cases l with
-  | none   => exact hu
+  | none   => exact rigidFreeField_opt hu
   | some _ => exact rigidFreeField_proj hk hu _
 
 /- The per-label field of a `Ground` row, under an assignment that is rigid-free everywhere, is
@@ -467,6 +557,7 @@ theorem semSubRow_iff_coupledCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty
     (hr : GroundRow r) (hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ bs, Γ U = some bs) (hTs_all : ∀ α b, Γ α = some b → α ∈ Ts)
     (hground : ∀ T b, Γ T = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
+    (hnb : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.lower) ∧ NotBotRow (rowOfBase b.upper))
     (hcons : ∀ (l : Option Label) (U : Ty_param) (acc' : Ty_param → FieldDesc),
       SubBase (fieldBoundsAt Γ acc' l U).1.base (fieldBoundsAt Γ acc' l U).2.base)
     (hconsist : ∀ T b, Γ T = some b → ∀ ρ,
@@ -483,11 +574,11 @@ theorem semSubRow_iff_coupledCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty
   constructor
   · -- completeness: each enumerated corner is realized by the topological witness
     intro hsem _l₀ _ c hcmem
-    obtain ⟨hcg, hcbox⟩ :=
+    obtain ⟨_, hcbox⟩ :=
       coupledCornerAssigns_complete_props Γ _l₀ Ts hnodup htopo hground dflt hdflt c hcmem
     exact subrow_corner_complete_coupled r p Γ Ts _l₀ c hnodup htopo hclosed hr hp hTs_all hub_ground
-      (fun T b hb => (hground T b hb).1) hcg hconsist
-      (fun T b hb => hcbox T b hb (hTs_all T b hb)) hrelr hrelp hsem
+      (fun T b hb => (hground T b hb).1) (fun T b hb => (hnb T b hb).1) (fun T b hb => (hnb T b hb).2)
+      hconsist (fun T b hb => hcbox T b hb (hTs_all T b hb)) hrelr hrelp hsem
   · -- soundness: the finite check
     intro H
     exact semSubRow_of_coupledCorners_finite r p Γ Ts dflt lf hnodup htopo hclosed hr hp hdecl
@@ -503,6 +594,7 @@ noncomputable def decidableSemSubRow_coupled (r p : Row) (Γ : TyParamEnv) (Ts :
     (hr : GroundRow r) (hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ bs, Γ U = some bs) (hTs_all : ∀ α b, Γ α = some b → α ∈ Ts)
     (hground : ∀ T b, Γ T = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
+    (hnb : ∀ T b, Γ T = some b → NotBotRow (rowOfBase b.lower) ∧ NotBotRow (rowOfBase b.upper))
     (hcons : ∀ (l : Option Label) (U : Ty_param) (acc' : Ty_param → FieldDesc),
       SubBase (fieldBoundsAt Γ acc' l U).1.base (fieldBoundsAt Γ acc' l U).2.base)
     (hconsist : ∀ T b, Γ T = some b → ∀ ρ,
@@ -513,6 +605,6 @@ noncomputable def decidableSemSubRow_coupled (r p : Row) (Γ : TyParamEnv) (Ts :
   let h := exists_fresh_label (rowLabels r ++ rowLabels p ++ coupledBoundLabels Γ Ts)
   decidable_of_iff _
     (semSubRow_iff_coupledCorners r p Γ Ts dflt h.choose hnodup htopo hclosed hr hp hdecl hTs_all
-      hground hcons hconsist hdflt hrelr hrelp h.choose_spec).symm
+      hground hnb hcons hconsist hdflt hrelr hrelp h.choose_spec).symm
 
 end Splat

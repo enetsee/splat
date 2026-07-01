@@ -8,17 +8,14 @@ import Mathlib.Data.String.Basic
 type parameters), `SimpleRow` (nodup-carrying), and the parameter-free core operations:
 `nubLabels`, `proj`, `mergeField`/`mergeSimple`, `normalize`.
 
-A `SimpleRow`'s `unknown` is a full `FieldDesc` — a requiredness together with a type in contrast to
-Hack's current representation. The requiredness at the unknown position is what lets the row lattice
-reach a *bottom*: `{ ∅ ; .req .bot }` is uninhabited (every absent field is *required* at the empty
-type ⊥, so no record satisfies it), whereas `{ ∅ ; .opt .bot }` is the empty row (every absent
-field optional), the identity for `mergeSimple`.
+A `SimpleRow`'s `unknown` is a *base*, not a full `FieldDesc`: the absent labels are always
+*optional*.  A required unknown would be uninhabited regardless of its base (every one of the
+infinitely many absent labels forced present), so its only content is "is this row bottom" — and
+bottom is represented *solely* as `Base.bot` (a `SimpleRow` is never bottom; a bottom contribution
+is a splat carrying `spread .bot`).  This mirrors the OCaml `repr.ml` (opt-only `row_simple.unknown`).
 
-Were `unknown` just a type, implicitly always optional, these two rows would coincide and the bottom
-row could not be expressed.
-
-Accordingly `proj` returns the stored descriptor or `unknown` directly, and `mergeSimple` merges the
-two `unknown` descriptors with `mergeField`.
+Accordingly `proj` returns the stored descriptor, or `.opt unknown` for an absent label, and
+`mergeSimple` merges the two `unknown` *bases* (`mergeField` of two optionals = a union of bases).
 -/
 
 namespace Splat
@@ -66,7 +63,7 @@ mutual
       inductive occurrence (kernel rejection), so it is carried by `SimpleRow` instead and
       re-established by `normalize`. -/
   inductive Row : Type where
-    | simple : List (Label × FieldDesc) → FieldDesc → Row
+    | simple : List (Label × FieldDesc) → Base → Row
     | splat  : List SplatElem → Row
 
   /-- A splat element is a `Spread` of a base type (OCaml `row_splat_elem = Spread of base`).
@@ -81,7 +78,7 @@ end
     field labels contain no duplicates. -/
 structure SimpleRow where
   known   : List (Label × FieldDesc)
-  unknown : FieldDesc
+  unknown : Base
   nodup   : (known.map Prod.fst).Nodup
 
 /- ---------------------------------------------------------------------------------------------- -/
@@ -156,7 +153,7 @@ theorem map_fst_eq (f : Label → Label × FieldDesc) (hf : ∀ l, (f l).1 = l) 
 def proj (r : SimpleRow) (l : Label) : FieldDesc :=
   match r.known.lookup l with
   | some d => d
-  | none   => r.unknown
+  | none   => .opt r.unknown
 
 -- Characterisation lemmas for the association-list representation.  With these, every
 -- per-field projection proof reduces to membership / lookup reasoning.
@@ -197,10 +194,10 @@ theorem lookup_map_pair (g : Label → FieldDesc) (l : Label) :
       rw [beq_eq_false_iff_ne.mpr h]
       simp only [List.mem_cons, h, false_or, ih]
 
-/-- If a label is absent from a row's keys, it projects to `unknown`. -/
+/-- If a label is absent from a row's keys, it projects to `.opt unknown`. -/
 theorem proj_not_mem (r : SimpleRow) (l : Label) (h : l ∉ r.known.map Prod.fst) :
-    proj r l = r.unknown := by
-  -- the label is absent, so `lookup` returns `none` and `proj` falls back to `unknown`
+    proj r l = .opt r.unknown := by
+  -- the label is absent, so `lookup` returns `none` and `proj` falls back to `.opt unknown`
   unfold proj
   rw [lookup_eq_none_keys r.known l h]
 
@@ -223,13 +220,13 @@ def mergeField (left right : FieldDesc) : FieldDesc :=
 
     The result's key list is the deduplicated union of both key lists, so the `Nodup`
     obligation is discharged directly from `nubLabels_nodup`.  Each key's descriptor is
-    obtained by `mergeField`ing the two projections; absent labels project to the unknown
-    descriptor, so this single formula is correct for every label.  The two `unknown`
-    descriptors are merged the same way. -/
+    obtained by `mergeField`ing the two projections; absent labels project to `.opt unknown`,
+    so this single formula is correct for every label.  Both unknowns are optional, so their
+    merge is the union of their bases (matching `mergeField` on two `.opt`s). -/
 def mergeSimple (left right : SimpleRow) : SimpleRow :=
   let keys := nubLabels (left.known.map Prod.fst ++ right.known.map Prod.fst)
   { known   := keys.map (fun l => (l, mergeField (proj left l) (proj right l)))
-    unknown := mergeField left.unknown right.unknown
+    unknown := .union left.unknown right.unknown
     nodup   := by rw [map_fst_eq _ (fun l => rfl)]; exact nubLabels_nodup _ }
 
 /-- The key structural theorem: `proj` distributes over `mergeSimple`. Given two rows `left` and
@@ -246,11 +243,12 @@ theorem proj_mergeSimple (left right : SimpleRow) (l : Label) :
     -- `l` is a known key: its stored descriptor is exactly the merged field
     rw [if_pos h]
   case neg =>
-    -- `l` is absent from both sides: each projection falls back to its `unknown`,
-    -- and the merged `unknown` is `mergeField left.unknown right.unknown` (defeq closes it)
+    -- `l` is absent from both sides: each projection falls back to `.opt unknown`, and the merged
+    -- unknown is `.union`; `mergeField (.opt _) (.opt _) = .opt (.union _ _)` closes it definitionally
     rw [if_neg h]
     rw [mem_nubLabels, List.mem_append, not_or] at h
     rw [lookup_eq_none_keys left.known l h.1, lookup_eq_none_keys right.known l h.2]
+    rfl
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 5. Normalisation                                                                            -/
@@ -258,17 +256,17 @@ theorem proj_mergeSimple (left right : SimpleRow) (l : Label) :
 
 /-- Turn a raw (possibly duplicate-keyed) field list into a duplicate-free `SimpleRow`,
     keeping the first occurrence of each label.  `proj` is preserved (see `proj_normalize`). -/
-def normalize (fs : List (Label × FieldDesc)) (u : FieldDesc) : SimpleRow :=
-  { known   := (nubLabels (fs.map Prod.fst)).map (fun l => (l, (fs.lookup l).getD u))
+def normalize (fs : List (Label × FieldDesc)) (u : Base) : SimpleRow :=
+  { known   := (nubLabels (fs.map Prod.fst)).map (fun l => (l, (fs.lookup l).getD (.opt u)))
     unknown := u
     nodup   := by rw [map_fst_eq _ (fun l => rfl)]; exact nubLabels_nodup _ }
 
-theorem proj_normalize (fs : List (Label × FieldDesc)) (u : FieldDesc) (l : Label) :
-    proj (normalize fs u) l = match fs.lookup l with | some d => d | none => u := by
+theorem proj_normalize (fs : List (Label × FieldDesc)) (u : Base) (l : Label) :
+    proj (normalize fs u) l = match fs.lookup l with | some d => d | none => .opt u := by
   -- unfold `proj` on the normalised row (whose keys are the deduped originals)
   show (match ((nubLabels (fs.map Prod.fst)).map
-          (fun l => (l, (fs.lookup l).getD u))).lookup l with
-        | some d => d | none => u) = _
+          (fun l => (l, (fs.lookup l).getD (.opt u)))).lookup l with
+        | some d => d | none => .opt u) = _
   rw [lookup_map_pair]
   by_cases h : l ∈ fs.map Prod.fst
   case pos =>
@@ -287,14 +285,12 @@ theorem proj_normalize_simplerow (r : SimpleRow) (l : Label) :
 /- ## 6. Distinguished rows                                                                       -/
 /- ---------------------------------------------------------------------------------------------- -/
 
-/-- The empty / merge-identity row: every absent field is optional at ⊥ (OCaml `Simple.empty`). -/
-def emptyRow : SimpleRow := ⟨[], .opt .bot, List.nodup_nil⟩
-
-/-- The bottom (uninhabited) row: every absent field is *required* at ⊥ (OCaml `Simple.bot`). -/
-def botRow : SimpleRow := ⟨[], .req .bot, List.nodup_nil⟩
+/-- The empty / merge-identity row: every absent field is optional at ⊥ (OCaml `Simple.empty`).
+    There is no bottom *row*: bottom is solely `Base.bot` (a `SimpleRow` is never bottom). -/
+def emptyRow : SimpleRow := ⟨[], .bot, List.nodup_nil⟩
 
 /-- The top row: every absent field is optional at ⊤ (OCaml `Simple.top`). -/
-def topRow : SimpleRow := ⟨[], .opt .top, List.nodup_nil⟩
+def topRow : SimpleRow := ⟨[], .top, List.nodup_nil⟩
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 7. Canonicalisation                                                                         -/
@@ -326,34 +322,32 @@ def isBotField : FieldDesc → Bool
   | .req b => isBotBase b
   | .opt _ => false
 
-/-- A simple row is the bottom (uninhabited) row only when it has no known fields and its
-    `unknown` descriptor is bottom — i.e. it is literally `botRow`.  Per the per-field row
-    interpretation, a known field at `req ⊥` is deliberately *not* collapsed here. -/
-def isBotSimple (s : SimpleRow) : Bool := s.known.isEmpty && isBotField s.unknown
-
-/-- A row is bottom when its simple part is; a splat is never recognised as bottom. -/
+/-- A row is bottom exactly when it is a splat carrying a `spread .bot` (the bottom-row
+    contribution, which `canon` collapses to `Base.bot` when shape-wrapped).  A *simple* row is
+    never bottom — its `unknown` is opt-only, so it cannot force the absent labels.  (Per the
+    per-field interpretation a known field at `req ⊥` is deliberately *not* collapsed.) -/
 def isBotRow : Row → Bool
-  | .simple fs u => fs.isEmpty && isBotField u
-  | .splat _     => false
+  | .simple _ _ => false
+  | .splat es   => es.any (fun e => match e with | .spread b => isBotBase b)
 
 /-- The simple-row view of a base that is a *concrete* row contribution: a closed shape of a
-    simple row (deduplicated via `normalize`), or the bottom row for `.bot`.  Opaque spreads
-    (`.rigid`), non-shapes, and a shape of a splat have no single-row view (OCaml
+    simple row (deduplicated via `normalize`).  `.bot` (the bottom row) has *no* single-row view —
+    it is handled at the splat level by `isBotRow` / the `shapeBase` collapse.  Opaque spreads
+    (`.rigid`), non-shapes, and a shape of a splat have none either (OCaml
     `base_as_row_simple_opt`). -/
 def baseAsSimple : Base → Option SimpleRow
   | .shape (.simple fs u) => some (normalize fs u)
-  | .bot                  => some botRow
   | _                     => none
 
-/-- Merge two adjacent splat elements, but only when both are concrete row contributions; the
-    merged simple row is re-wrapped, collapsing an uninhabited result to `.bot` (OCaml
-    `merge_splat_elem_opt`). -/
+/-- Merge two adjacent splat elements, but only when both are concrete row contributions (never a
+    `spread .bot`, which has no single-row view); the merged simple row — never bottom — is
+    re-wrapped as a shape (OCaml `merge_splat_elem_opt`). -/
 def mergeSplatElem : SplatElem → SplatElem → Option SplatElem
   | .spread bl, .spread br =>
     match baseAsSimple bl, baseAsSimple br with
     | some sl, some sr =>
       let m := mergeSimple sl sr
-      some (.spread (if isBotSimple m then .bot else .shape (.simple m.known m.unknown)))
+      some (.spread (.shape (.simple m.known m.unknown)))
     | _, _ => none
 
 /-- Coalesce adjacent concrete spreads in a single right-to-left pass (OCaml
@@ -400,7 +394,7 @@ mutual
       if isBotRow row then .bot else .shape row
 
   def canonRow : Row → Row
-    | .simple fs u => .simple (canonFields fs) (canonField u)
+    | .simple fs u => .simple (canonFields fs) (canonBase u)
     | .splat elems =>
       let elems := mergeAdjacent (canonSplatElems elems)
       match elems with
@@ -469,7 +463,7 @@ mutual
     | .rigid α     => (Γ α).isSome = true        -- declared; any bounds (resolved by F-sub)
 
   def WfRow (Γ : TyParamEnv) : Row → Prop
-    | .simple fs u => WfFields Γ fs ∧ WfField Γ u
+    | .simple fs u => WfFields Γ fs ∧ WfBase Γ u
     | .splat es    => WfElems Γ es
 
   def WfField (Γ : TyParamEnv) : FieldDesc → Prop

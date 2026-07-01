@@ -360,7 +360,7 @@ theorem cornerStep_self (Γ : TyParamEnv) (l : Option Label) (tag : Ty_param →
 def boundRow (Γ : TyParamEnv) (b : Bool) (U : Ty_param) : Row :=
   match Γ U with
   | some bs => cond b (rowOfBase bs.upper) (rowOfBase bs.lower)
-  | none    => .simple [] (.opt .bot)
+  | none    => .simple [] .bot
 
 /-- The **symbolic tracker assignment** for peeling the source while the sinks track it (the
     soundness analogue of `buildEnv`).  Folding over the sinks `rest` in topological order, each `U`
@@ -583,19 +583,18 @@ theorem subField_optTop (X : FieldDesc) : SubField X (.opt .top) := by
     undeclared parameters), then apply the coupled peel (`subrow_coupled_sound`, §52).  The box being
     `ρ`-evaluated, the `ρ`-independent (decidable) enumeration is reconciled separately. -/
 theorem semSubRow_of_coupledCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_param)
-    (hnodup : Ts.Nodup) (hr : GroundRow r) (hp : GroundRow p)
+    (hnodup : Ts.Nodup) (_hr : GroundRow r) (_hp : GroundRow p)
     (hdecl : ∀ U ∈ Ts, ∃ bs, Γ U = some bs)
     (hcons : ∀ (l : Option Label) (U : Ty_param) (acc' : Ty_param → FieldDesc),
       SubBase (fieldBoundsAt Γ acc' l U).1.base (fieldBoundsAt Γ acc' l U).2.base)
-    (hground : ∀ U b, Γ U = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
+    (_hground : ∀ U b, Γ U = some b → GroundRow (rowOfBase b.lower) ∧ GroundRow (rowOfBase b.upper))
     (hcheck : ∀ ρ, Compatible ρ Γ → ∀ l₀ : Label,
       ∀ c ∈ coupledCornerAssigns Γ (some l₀) Ts (gOf ρ (some l₀)),
         SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p)) :
     SemSubRow r p Γ := by
   rw [semSubRow_iff_perLabel]
   intro ρ hc l₀
-  show SubField (projOpt (evalRow ρ r) (some l₀)) (projOpt (evalRow ρ p) (some l₀))
-  rw [← rowFieldAt_eval_ground ρ (some l₀) hc.1 r hr, ← rowFieldAt_eval_ground ρ (some l₀) hc.1 p hp]
+  -- the per-label goal is already the symbolic projection at `some l₀` — no bridge needed
   refine subrow_coupled_sound Γ (some l₀) r p (gOf ρ (some l₀)) Ts hnodup hdecl
     (hcons (some l₀)) ?_ (hcheck ρ hc l₀)
   -- the real assignment lies in each coupled box
@@ -604,7 +603,7 @@ theorem semSubRow_of_coupledCorners (r p : Row) (Γ : TyParamEnv) (Ts : List Ty_
   | none   => simp only [fieldBoundsAt, hU]; exact ⟨subField_botReq _, subField_optTop _⟩
   | some b =>
     simp only [fieldBoundsAt, hU]
-    exact inBox_of_compatible ρ Γ hc (some l₀) U b hU (hground U b hU).1 (hground U b hU).2
+    exact inBox_of_compatible ρ Γ hc l₀ U b hU
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 54. ρ-independence of the goal-check                                                          -/

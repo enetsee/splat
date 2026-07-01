@@ -8,6 +8,10 @@ The completeness direction (`SemSubRow → corner check`) realizes each corner a
 their upper bounds elsewhere.  This file builds the override primitive `rowUpdate` (set one field of a
 simple row, keeping the rest) and its projection / monotonicity lemmas — the building block for that
 witness.
+
+With the per-label anchor there is no collapse: a parameter's contribution at label `l` is read
+directly by `gOf ρ (some l)`, and the ground bounds are represented by opt-only simple rows
+`Lb`/`Ub` whose per-label field (via `proj`) equals the bound's evaluation `evalAt ρ' (some l)`.
 -/
 
 namespace Splat
@@ -58,18 +62,8 @@ theorem le_rowUpdate {R : SimpleRow} {l₀ : Label} {d : FieldDesc}
   · rw [if_neg h]; exact subField_refl _
 
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 32. Ground simple rows and closedness                                                        -/
+/- ## 32. Ground simple rows                                                                        -/
 /- ---------------------------------------------------------------------------------------------- -/
-
-/-- Substitution fixes a *ground* simple row — one whose known fields and `unknown` are all
-    parameter-free.  This is what makes the completeness witness `Closed`. -/
-theorem substSimple_fixed (ρ : GEnv) {S : SimpleRow}
-    (hk : GroundFields S.known) (hu : RigidFreeField S.unknown) :
-    substSimple ρ S = S := by
-  have hk' : substFields ρ S.known = S.known := substFields_fixed ρ hk
-  have hu' : substField ρ S.unknown = S.unknown := hu ρ
-  obtain ⟨k, u, nd⟩ := S
-  simp only [substSimple, hk', hu']
 
 /-- A list `(k ↦ g k)` is `Ground` when every value is parameter-free. -/
 theorem groundFields_map {g : Label → FieldDesc} (hg : ∀ k, RigidFreeField (g k)) :
@@ -90,16 +84,16 @@ theorem groundFields_lookup {fs : List (Label × FieldDesc)} (h : GroundFields f
     | true  => simp [hbeq] at hv; subst hv; exact hb
     | false => simp [hbeq] at hv; exact ih htl hv
 
-/-- `normalize` of a `Ground` field list (with a parameter-free `unknown`) is `Ground`: its known
-    values are looked-up from `fs` or default to `u`, all parameter-free. -/
-theorem groundFields_normalize {fs : List (Label × FieldDesc)} {u : FieldDesc}
-    (hk : GroundFields fs) (hu : RigidFreeField u) :
+/-- `normalize` of a `Ground` field list (with a parameter-free `unknown` base) is `Ground`: its
+    known values are looked-up from `fs` or default to `.opt u`, all parameter-free. -/
+theorem groundFields_normalize {fs : List (Label × FieldDesc)} {u : Base}
+    (hk : GroundFields fs) (hu : RigidFreeBase u) :
     GroundFields (normalize fs u).known := by
-  show GroundFields ((nubLabels (fs.map Prod.fst)).map (fun k => (k, (fs.lookup k).getD u)))
+  show GroundFields ((nubLabels (fs.map Prod.fst)).map (fun k => (k, (fs.lookup k).getD (.opt u))))
   apply groundFields_map
   intro k
   cases hl : fs.lookup k with
-  | none   => exact hu
+  | none   => exact rigidFreeField_opt hu
   | some v => exact groundFields_lookup hk hl
 
 /- ---------------------------------------------------------------------------------------------- -/
@@ -108,25 +102,22 @@ theorem groundFields_normalize {fs : List (Label × FieldDesc)} {u : FieldDesc}
 
 /-- The completeness witness for a corner assignment `c` at label `l₀`.  Each *declared* parameter is
     sent to its upper-bound row (`Ub α`) with the field at `l₀` overridden to the corner `c α`; an
-    undeclared parameter to a junk closed row.  For ground bounds (`Ub` parameter-free) this is a
-    `Closed` instantiation that realizes `c` at `l₀` and stays within the bounds. -/
+    undeclared parameter to a junk closed row.  Its per-label field is `rowUpdate (Ub α) l₀ (c α)`,
+    which realizes `c` at `l₀` and stays within the bounds. -/
 def completeWitness (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow) (c : Ty_param → FieldDesc)
     (l₀ : Label) : GEnv :=
   fun α => match Γ α with
     | some _ => .shape (.simple ((l₀, c α) :: (Ub α).known) (Ub α).unknown)
-    | none   => .shape (.simple [] (.opt .bot))
+    | none   => .shape (.simple [] .bot)
 
-/-- At a declared parameter, the witness collapses to the upper-bound row overridden at `l₀`. -/
-theorem collapseBase_completeWitness_some (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow)
-    (c : Ty_param → FieldDesc) (l₀ : Label) {α : Ty_param} {b : Bounds} (h : Γ α = some b) :
-    collapseBase (completeWitness Γ Ub c l₀ α) = rowUpdate (Ub α) l₀ (c α) := by
-  simp only [completeWitness, h]
-  rfl
-
-/-- At an undeclared parameter, the witness collapses to a junk closed row. -/
-theorem collapseBase_completeWitness_none (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow)
-    (c : Ty_param → FieldDesc) (l₀ : Label) {α : Ty_param} (h : Γ α = none) :
-    collapseBase (completeWitness Γ Ub c l₀ α) = normalize [] (.opt .bot) := by
+/-- At a declared parameter, the witness's field at any label `l` is the upper-bound row overridden
+    at `l₀`, projected at `l`. -/
+theorem gOf_completeWitness_some (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow)
+    (c : Ty_param → FieldDesc) (l₀ : Label) {α : Ty_param} {b : Bounds} (h : Γ α = some b)
+    (l : Label) :
+    gOf (completeWitness Γ Ub c l₀) (some l) α = proj (rowUpdate (Ub α) l₀ (c α)) l := by
+  show baseFieldAt (fun _ => .opt .bot) (some l) (completeWitness Γ Ub c l₀ α)
+      = proj (rowUpdate (Ub α) l₀ (c α)) l
   simp only [completeWitness, h]
   rfl
 
@@ -134,74 +125,39 @@ theorem collapseBase_completeWitness_none (Γ : TyParamEnv) (Ub : Ty_param → S
 theorem gOf_completeWitness (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow) (c : Ty_param → FieldDesc)
     (l₀ : Label) {α : Ty_param} {b : Bounds} (h : Γ α = some b) :
     gOf (completeWitness Γ Ub c l₀) (some l₀) α = c α := by
-  show projOpt (collapseBase (completeWitness Γ Ub c l₀ α)) (some l₀) = c α
-  rw [collapseBase_completeWitness_some Γ Ub c l₀ h]
-  show proj (rowUpdate (Ub α) l₀ (c α)) l₀ = c α
-  rw [proj_rowUpdate, if_pos rfl]
+  rw [gOf_completeWitness_some Γ Ub c l₀ h l₀, proj_rowUpdate, if_pos rfl]
 
-/-- The witness is `Closed`: at every parameter its collapsed row is ground (parameter-free), so a
-    further substitution fixes it. -/
-theorem closed_completeWitness (Γ : TyParamEnv) (Ub : Ty_param → SimpleRow)
-    (c : Ty_param → FieldDesc) (l₀ : Label)
-    (hUk : ∀ α, GroundFields (Ub α).known) (hUu : ∀ α, RigidFreeField (Ub α).unknown)
-    (hcg : ∀ α b, Γ α = some b → RigidFreeField (c α)) :
-    Closed (completeWitness Γ Ub c l₀) := by
-  intro α
-  cases h : Γ α with
-  | some b =>
-    rw [collapseBase_completeWitness_some Γ Ub c l₀ h]
-    apply substSimple_fixed
-    · exact groundFields_normalize ⟨hcg α b h, hUk α⟩ (hUu α)
-    · exact hUu α
-  | none =>
-    rw [collapseBase_completeWitness_none Γ Ub c l₀ h]
-    apply substSimple_fixed
-    · exact (by trivial : GroundFields (normalize ([] : List (Label × FieldDesc)) (.opt .bot)).known)
-    · exact fun _ => rfl
-
-/-- The witness is `Compatible` with `Γ`: at every declared parameter its collapsed row lies between
-    the (ground, ρ-independent) bound rows — the lower at the corner `l₀` by box-membership and
-    elsewhere by bound consistency, the upper by `rowUpdate_le`. -/
+/-- The witness is `Compatible` with `Γ`: at every declared parameter and label its field lies
+    between the (ground, ρ-independent) bound rows — the lower at the corner `l₀` by box-membership
+    and elsewhere by bound consistency, the upper by `rowUpdate_le`. -/
 theorem compatible_completeWitness (Γ : TyParamEnv) (Ub Lb : Ty_param → SimpleRow)
     (c : Ty_param → FieldDesc) (l₀ : Label)
-    (hLb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.lower) = Lb α)
-    (hUb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.upper) = Ub α)
-    (hUk : ∀ α, GroundFields (Ub α).known) (hUu : ∀ α, RigidFreeField (Ub α).unknown)
-    (hcg : ∀ α b, Γ α = some b → RigidFreeField (c α))
+    (hLb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.lower) = proj (Lb α) l)
+    (hUb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.upper) = proj (Ub α) l)
     (hconsist : ∀ α, SubField_row (Lb α) (Ub α))
     (hcbox : ∀ α b, Γ α = some b →
       SubField (proj (Lb α) l₀) (c α) ∧ SubField (c α) (proj (Ub α) l₀)) :
     Compatible (completeWitness Γ Ub c l₀) Γ := by
-  refine ⟨closed_completeWitness Γ Ub c l₀ hUk hUu hcg, ?_⟩
-  intro α b h
-  rw [hLb α b h (completeWitness Γ Ub c l₀), hUb α b h (completeWitness Γ Ub c l₀),
-      collapseBase_completeWitness_some Γ Ub c l₀ h]
-  refine ⟨?_, rowUpdate_le (hcbox α b h).2⟩
-  -- lower bound ≤ the overridden row: at `l₀` by box-membership, elsewhere by consistency
-  apply SubField_row.mk
-  intro l
-  rw [proj_rowUpdate]
+  intro α b h l
+  rw [hLb α b h (completeWitness Γ Ub c l₀) l, hUb α b h (completeWitness Γ Ub c l₀) l,
+      gOf_completeWitness_some Γ Ub c l₀ h l, proj_rowUpdate]
   by_cases hl : l = l₀
-  · subst hl; rw [if_pos rfl]; exact (hcbox α b h).1
-  · rw [if_neg hl]; exact (hconsist α).at l
+  · subst hl; rw [if_pos rfl]; exact hcbox α b h
+  · rw [if_neg hl]; exact ⟨(hconsist α).at l, subField_refl _⟩
 
 /- ---------------------------------------------------------------------------------------------- -/
 /- ## 34. Completeness on the ground-bounds fragment                                               -/
 /- ---------------------------------------------------------------------------------------------- -/
 
-/-- **Completeness (ground bounds).**  For `Ground` rows mentioning only declared parameters, and
-    `Ground` (parameter-free) bounds, the semantic subrow forces the per-label goal at every in-box
-    corner assignment `c`: realize `c` at `l₀` by the `completeWitness`, which is `Compatible`, then
-    read `SemSubRow` off at `l₀` and rewrite the evaluated projection to `c`'s via the bridge
-    (`rowFieldAt_eval_ground`) and relevance (`rowFieldAt_congr`, since the witness agrees with `c`
-    on the rows' mentioned parameters). -/
+/-- **Completeness (ground bounds).**  For rows mentioning only declared parameters, and ground
+    (ρ-independent) bounds, the semantic subrow forces the per-label goal at every in-box corner
+    assignment `c`: realize `c` at `l₀` by the `completeWitness`, which is `Compatible`, then read
+    `SemSubRow` off at `l₀` and rewrite each per-label field to `c`'s via relevance
+    (`rowFieldAt_congr`, since the witness agrees with `c` on the rows' mentioned parameters). -/
 theorem subrow_corner_complete_ground (r p : Row) (Γ : TyParamEnv)
     (Ub Lb : Ty_param → SimpleRow) (c : Ty_param → FieldDesc) (l₀ : Label)
-    (hr : GroundRow r) (hp : GroundRow p)
-    (hLb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.lower) = Lb α)
-    (hUb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.upper) = Ub α)
-    (hUk : ∀ α, GroundFields (Ub α).known) (hUu : ∀ α, RigidFreeField (Ub α).unknown)
-    (hcg : ∀ α b, Γ α = some b → RigidFreeField (c α))
+    (hLb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.lower) = proj (Lb α) l)
+    (hUb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.upper) = proj (Ub α) l)
     (hconsist : ∀ α, SubField_row (Lb α) (Ub α))
     (hcbox : ∀ α b, Γ α = some b →
       SubField (proj (Lb α) l₀) (c α) ∧ SubField (c α) (proj (Ub α) l₀))
@@ -209,69 +165,46 @@ theorem subrow_corner_complete_ground (r p : Row) (Γ : TyParamEnv)
     (hsem : SemSubRow r p Γ) :
     SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p) := by
   have hcompat : Compatible (completeWitness Γ Ub c l₀) Γ :=
-    compatible_completeWitness Γ Ub Lb c l₀ hLb hUb hUk hUu hcg hconsist hcbox
-  have key := (hsem (completeWitness Γ Ub c l₀) hcompat).at l₀
-  -- rewrite each evaluated projection to `c`'s symbolic projection (bridge + relevance)
-  have er : proj (evalRow (completeWitness Γ Ub c l₀) r) l₀ = rowFieldAt c (some l₀) r := by
-    have hbridge := rowFieldAt_eval_ground (completeWitness Γ Ub c l₀) (some l₀) hcompat.1 r hr
-    have hcongr : rowFieldAt (gOf (completeWitness Γ Ub c l₀) (some l₀)) (some l₀) r
-                = rowFieldAt c (some l₀) r :=
-      rowFieldAt_congr (some l₀) r (fun α ha =>
-        gOf_completeWitness Γ Ub c l₀ (hrel α (Or.inl ha)).choose_spec)
-    show projOpt (evalRow (completeWitness Γ Ub c l₀) r) (some l₀) = rowFieldAt c (some l₀) r
-    rw [← hbridge]; exact hcongr
-  have ep : proj (evalRow (completeWitness Γ Ub c l₀) p) l₀ = rowFieldAt c (some l₀) p := by
-    have hbridge := rowFieldAt_eval_ground (completeWitness Γ Ub c l₀) (some l₀) hcompat.1 p hp
-    have hcongr : rowFieldAt (gOf (completeWitness Γ Ub c l₀) (some l₀)) (some l₀) p
-                = rowFieldAt c (some l₀) p :=
-      rowFieldAt_congr (some l₀) p (fun α ha =>
-        gOf_completeWitness Γ Ub c l₀ (hrel α (Or.inr ha)).choose_spec)
-    show projOpt (evalRow (completeWitness Γ Ub c l₀) p) (some l₀) = rowFieldAt c (some l₀) p
-    rw [← hbridge]; exact hcongr
+    compatible_completeWitness Γ Ub Lb c l₀ hLb hUb hconsist hcbox
+  have key := hsem (completeWitness Γ Ub c l₀) hcompat l₀
+  simp only [evalAt] at key
+  -- rewrite each witness per-label field to `c`'s symbolic projection (relevance)
+  have er : rowFieldAt (gOf (completeWitness Γ Ub c l₀) (some l₀)) (some l₀) r
+          = rowFieldAt c (some l₀) r :=
+    rowFieldAt_congr (some l₀) r (fun α ha =>
+      gOf_completeWitness Γ Ub c l₀ (hrel α (Or.inl ha)).choose_spec)
+  have ep : rowFieldAt (gOf (completeWitness Γ Ub c l₀) (some l₀)) (some l₀) p
+          = rowFieldAt c (some l₀) p :=
+    rowFieldAt_congr (some l₀) p (fun α ha =>
+      gOf_completeWitness Γ Ub c l₀ (hrel α (Or.inr ha)).choose_spec)
   rw [er, ep] at key
   exact key
 
 /- ---------------------------------------------------------------------------------------------- -/
-/- ## 35. Soundness on the ground-bounds fragment, and the characterization                        -/
+/- ## 35. Soundness on the ground-bounds fragment                                                   -/
 /- ---------------------------------------------------------------------------------------------- -/
 
 /-- **Soundness (ground bounds), `∀`-in-box form.**  If the per-label goal holds at *every* in-box
     assignment, at every label, then `SemSubRow` holds.  No corner reduction is needed here: the real
-    assignment `gOf ρ l₀` is itself in-box (`inBox_of_compatible`), with the box reconciled to the
-    ρ-independent `Lb`/`Ub` endpoints via the bridge (`rowFieldAt_eval_ground`).  (Reducing the
-    `∀`-in-box check to the finite corners is the separate decidability step, via `peel_all`.) -/
+    assignment `gOf ρ (some l₀)` is itself in-box (`Compatible`), with the box reconciled to the
+    ρ-independent `Lb`/`Ub` endpoints via `hLb`/`hUb`.  (Reducing the `∀`-in-box check to the finite
+    corners is the separate decidability step, via `peel_all`.) -/
 theorem subrow_ground_sound (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param → SimpleRow)
-    (hr : GroundRow r) (hp : GroundRow p)
-    (hLb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.lower) = Lb α)
-    (hUb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.upper) = Ub α)
-    (hLground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.lower))
-    (hUground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.upper))
+    (hLb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.lower) = proj (Lb α) l)
+    (hUb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.upper) = proj (Ub α) l)
     (hcheck : ∀ l₀ : Label, ∀ c : Ty_param → FieldDesc,
       (∀ α b, Γ α = some b → InBox (proj (Lb α) l₀) (proj (Ub α) l₀) (c α)) →
       SubField (rowFieldAt c (some l₀) r) (rowFieldAt c (some l₀) p)) :
     SemSubRow r p Γ := by
   rw [semSubRow_iff_perLabel]
   intro ρ hcompat l₀
-  -- the per-label goal at `gOf ρ (some l₀)` (bridge the evaluated projection to the symbolic one)
-  show SubField (projOpt (evalRow ρ r) (some l₀)) (projOpt (evalRow ρ p) (some l₀))
-  rw [← rowFieldAt_eval_ground ρ (some l₀) hcompat.1 r hr,
-      ← rowFieldAt_eval_ground ρ (some l₀) hcompat.1 p hp]
-  -- `gOf ρ (some l₀)` is in-box, so the hypothesis applies
+  -- the per-label goal at `gOf ρ (some l₀)`, which is in-box (`Compatible`)
   apply hcheck l₀ (gOf ρ (some l₀))
   intro α b hΓ
-  obtain ⟨hlo, hhi⟩ :=
-    inBox_of_compatible ρ Γ hcompat (some l₀) α b hΓ (hLground α b hΓ) (hUground α b hΓ)
-  -- reconcile the coupled box endpoints to the ρ-independent `Lb`/`Ub` projections
-  have hrec_lo : rowFieldAt (gOf ρ (some l₀)) (some l₀) (rowOfBase b.lower) = proj (Lb α) l₀ := by
-    rw [rowFieldAt_eval_ground ρ (some l₀) hcompat.1 (rowOfBase b.lower) (hLground α b hΓ)]
-    show proj (evalRow ρ (rowOfBase b.lower)) l₀ = proj (Lb α) l₀
-    rw [hLb α b hΓ ρ]
-  have hrec_hi : rowFieldAt (gOf ρ (some l₀)) (some l₀) (rowOfBase b.upper) = proj (Ub α) l₀ := by
-    rw [rowFieldAt_eval_ground ρ (some l₀) hcompat.1 (rowOfBase b.upper) (hUground α b hΓ)]
-    show proj (evalRow ρ (rowOfBase b.upper)) l₀ = proj (Ub α) l₀
-    rw [hUb α b hΓ ρ]
-  rw [hrec_lo] at hlo
-  rw [hrec_hi] at hhi
+  obtain ⟨hlo, hhi⟩ := hcompat α b hΓ l₀
+  -- reconcile the box endpoints to the ρ-independent `Lb`/`Ub` projections
+  rw [hLb α b hΓ ρ l₀] at hlo
+  rw [hUb α b hΓ ρ l₀] at hhi
   exact ⟨hlo, hhi⟩
 
 end Splat

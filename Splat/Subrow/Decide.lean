@@ -303,10 +303,10 @@ omit [∀ a b : Base, Decidable (SubBase a b)] in
 /-- Projecting a *ground* simple row (rigid-free known fields and `unknown`) gives a rigid-free
     field: the projection is either a looked-up known field or the `unknown`. -/
 theorem rigidFreeField_proj {R : SimpleRow} (hk : GroundFields R.known)
-    (hu : RigidFreeField R.unknown) (l : Label) : RigidFreeField (proj R l) := by
-  show RigidFreeField (match R.known.lookup l with | some d => d | none => R.unknown)
+    (hu : RigidFreeBase R.unknown) (l : Label) : RigidFreeField (proj R l) := by
+  show RigidFreeField (match R.known.lookup l with | some d => d | none => .opt R.unknown)
   cases hl : R.known.lookup l with
-  | none   => exact hu                          -- absent label projects to the `unknown`
+  | none   => exact rigidFreeField_opt hu       -- absent label projects to `.opt unknown`
   | some d => exact groundFields_lookup hk hl   -- present label projects to a known (ground) field
 
 /-- An in-box corner of a box with rigid-free endpoints is rigid-free: every corner candidate is a
@@ -348,13 +348,8 @@ theorem rigidFreeField_of_mem_rigidCorners {lo hi d : FieldDesc}
     feeding §35 `subrow_ground_sound`. -/
 theorem semSubRow_iff_finite (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param → SimpleRow)
     (Ts : List Ty_param) (lf : Label)
-    (hr : GroundRow r) (hp : GroundRow p)
-    (hLb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.lower) = Lb α)
-    (hUb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.upper) = Ub α)
-    (hLground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.lower))
-    (hUground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.upper))
-    (hLk : ∀ α, GroundFields (Lb α).known) (hLu : ∀ α, RigidFreeField (Lb α).unknown)
-    (hUk : ∀ α, GroundFields (Ub α).known) (hUu : ∀ α, RigidFreeField (Ub α).unknown)
+    (hLb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.lower) = proj (Lb α) l)
+    (hUb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.upper) = proj (Ub α) l)
     (hconsist : ∀ α, SubField_row (Lb α) (Ub α))
     (hnodup : Ts.Nodup) (hdecl : ∀ U, U ∈ Ts ↔ ∃ b, Γ U = some b)
     (hrelr : ∀ α, rowMentions r α → α ∈ Ts) (hrelp : ∀ α, rowMentions p α → α ∈ Ts)
@@ -370,13 +365,7 @@ theorem semSubRow_iff_finite (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param →
     -- completeness: `SemSubRow` forces the goal at each enumerated corner, at any label
     intro hsem l₀ _hl₀ a ha
     rw [mem_cornerAssigns Ts hnodup a] at ha
-    apply subrow_corner_complete_ground r p Γ Ub Lb a l₀ hr hp hLb hUb hUk hUu
-    · -- hcg: each enumerated corner is rigid-free (ground box endpoints)
-      intro α b hΓ
-      exact rigidFreeField_of_mem_rigidCorners
-        (rigidFreeField_proj (hLk α) (hLu α) l₀) (rigidFreeField_proj (hUk α) (hUu α) l₀)
-        (ha.1 α ((hdecl α).mpr ⟨b, hΓ⟩))
-    · exact hconsist
+    apply subrow_corner_complete_ground r p Γ Ub Lb a l₀ hLb hUb hconsist
     · -- hcbox: each enumerated corner lies in its box
       intro α b hΓ
       exact mem_rigidCorners (ha.1 α ((hdecl α).mpr ⟨b, hΓ⟩))
@@ -419,7 +408,7 @@ theorem semSubRow_iff_finite (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param →
         rw [rowFieldAt_absent_eq a r hlfr hl₀r, rowFieldAt_absent_eq a p hlfp hl₀p] at hatlf
         exact hatlf
     -- soundness: lift the corner check to the `∀`-in-box check (§35) via `perLabel_iff`
-    apply subrow_ground_sound r p Γ Lb Ub hr hp hLb hUb hLground hUground
+    apply subrow_ground_sound r p Γ Lb Ub hLb hUb
     intro l₀ c hcboxc
     refine (perLabel_iff r p Ts hnodup hrelr hrelp
         (fun α => (proj (Lb α) l₀, proj (Ub α) l₀)) (some l₀)).mp (hcornerAll l₀) c ?_
@@ -435,13 +424,8 @@ theorem semSubRow_iff_finite (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param →
     (`exists_fresh_label`); the reduced check is itself a concrete decidable list quantification. -/
 noncomputable def decidableSemSubRow (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_param → SimpleRow)
     (Ts : List Ty_param)
-    (hr : GroundRow r) (hp : GroundRow p)
-    (hLb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.lower) = Lb α)
-    (hUb : ∀ α b, Γ α = some b → ∀ ρ', evalRow ρ' (rowOfBase b.upper) = Ub α)
-    (hLground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.lower))
-    (hUground : ∀ α b, Γ α = some b → GroundRow (rowOfBase b.upper))
-    (hLk : ∀ α, GroundFields (Lb α).known) (hLu : ∀ α, RigidFreeField (Lb α).unknown)
-    (hUk : ∀ α, GroundFields (Ub α).known) (hUu : ∀ α, RigidFreeField (Ub α).unknown)
+    (hLb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.lower) = proj (Lb α) l)
+    (hUb : ∀ α b, Γ α = some b → ∀ ρ' l, evalAt ρ' (some l) (rowOfBase b.upper) = proj (Ub α) l)
     (hconsist : ∀ α, SubField_row (Lb α) (Ub α))
     (hnodup : Ts.Nodup) (hdecl : ∀ U, U ∈ Ts ↔ ∃ b, Γ U = some b)
     (hrelr : ∀ α, rowMentions r α → α ∈ Ts) (hrelp : ∀ α, rowMentions p α → α ∈ Ts) :
@@ -450,7 +434,7 @@ noncomputable def decidableSemSubRow (r p : Row) (Γ : TyParamEnv) (Lb Ub : Ty_p
   let h := exists_fresh_label (rowLabels r ++ rowLabels p ++
       Ts.flatMap (fun U => (Lb U).known.map Prod.fst ++ (Ub U).known.map Prod.fst))
   decidable_of_iff _
-    (semSubRow_iff_finite r p Γ Lb Ub Ts h.choose hr hp hLb hUb hLground hUground
-      hLk hLu hUk hUu hconsist hnodup hdecl hrelr hrelp h.choose_spec).symm
+    (semSubRow_iff_finite r p Γ Lb Ub Ts h.choose hLb hUb
+      hconsist hnodup hdecl hrelr hrelp h.choose_spec).symm
 
 end Splat
