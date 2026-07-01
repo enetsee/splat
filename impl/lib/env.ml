@@ -168,32 +168,24 @@ and resolve_elem ?except (env : t) (e : Row.Splat_elem.t) : Row.Splat_elem.t lis
   | Row.Splat_elem.Spread b -> [ Row.Splat_elem.Spread (resolve_base ?except env b) ]
 
 and resolve_spread_var (env : t) (v : Ty_var.t) : Row.Splat_elem.t list =
-  (* A spread'd flex var resolves to its current solution as a ROW.  Combine its bound
-     SHAPES at the ROW level — [Row.join] of the lowers (covariant) / [Row.meet] of the
-     uppers (contravariant) — NOT via [Base.join]/[Base.meet] / [solve_ty_var]: base join
-     does not distribute into shapes, so it would yield an ill-formed
-     [Spread (Union (Shape, Shape))]; the row join is the principal single-row bound.  An
-     unbounded var is the EMPTY row (the merge identity, contributing nothing, NOT
-     bottom).  Mirrors the retired [solve_row_var]. *)
+  (* A spread'd flex var resolves to its current solution.  Combine its bound bases with
+     [Base.join] of the lowers (covariant) / [Base.meet] of the uppers (contravariant) —
+     the PRECISE principal bound.  For incomparable lower shapes that is a UNION of shapes;
+     the union floats OUT of the splat at canon time ([canon_base] distributes a
+     [Spread (Union …)] into a top-level union), so here we just emit one spread of the
+     combined base.  An unbounded var is the EMPTY row (the merge identity, contributing
+     nothing, NOT bottom). *)
   let Ty_var_env.{ upper; lower } = Ty_var_env.get env.ty_var v in
-  let as_row b =
-    match resolve_base env b with
-    | Base.Shape r -> r
-    | Base.Bottom -> Row.bot
-    | Base.Top | Base.Prim _ | Base.Union _ | Base.Flex _ | Base.Rigid _ ->
-      failwith "resolve_spread_var: spread variable bound is not a shape or bottom"
-  in
-  let row =
-    match lower, upper with
-    | [], [] -> Row.empty
-    | _ :: _, _ ->
-      List.fold_left lower ~init:Row.bot ~f:(fun acc b -> Row.join acc (as_row b))
-    | [], _ :: _ ->
-      List.fold_left upper ~init:Row.top ~f:(fun acc b -> Row.meet acc (as_row b))
-  in
-  match row with
-  | Row.Row_simple s -> [ Row.Splat_elem.simple s ]
-  | Row.Row_splat { elems } -> elems
+  match lower, upper with
+  | [], [] -> [ Row.Splat_elem.simple Row.Simple.empty ]
+  | _ :: _, _ ->
+    [ Row.Splat_elem.spread
+        (List.fold_left lower ~init:Base.bot ~f:(fun acc b -> Base.join acc (resolve_base env b)))
+    ]
+  | [], _ :: _ ->
+    [ Row.Splat_elem.spread
+        (List.fold_left upper ~init:Base.top ~f:(fun acc b -> Base.meet acc (resolve_base env b)))
+    ]
 
 and resolve_simple ?except (env : t) (s : Row.Simple.t) : Row.Simple.t =
   Row.Simple.
@@ -209,6 +201,8 @@ and resolve_base ?except (env : t) (b : Base.t) : Base.t =
   | Base.Top | Base.Bottom | Base.Prim _ | Base.Rigid _ -> b
   | Base.Union (a, c) ->
     Base.union (resolve_base ?except env a) (resolve_base ?except env c)
-  | Base.Shape r -> Base.shape (resolve_row ?except env r)
+  (* [Base.canon] (not [Base.shape]) so a resolved splat carrying a union spread DISTRIBUTES
+     out to a top-level union here; on a union-free shape it is idempotent. *)
+  | Base.Shape r -> Base.canon (Base.Shape (resolve_row ?except env r))
   | Base.Flex v -> solve_ty_var env v
 ;;

@@ -281,13 +281,41 @@ module Types = struct
     | Spread (Top | Bottom | Prim _ | Union _ | Flex _ | Rigid _) -> Label.Set.empty
   ;;
 
+  (* Find the first [Spread (Union …)] in a splat's elements, returning the elements
+     before it, the two union branches, and the elements after — or [None] if the splat
+     has no union spread. *)
+  let rec split_first_union_spread elems =
+    match elems with
+    | [] -> None
+    | Spread (Union (p, q)) :: rest -> Some ([], p, q, rest)
+    | e :: rest ->
+      (match split_first_union_spread rest with
+       | Some (prefix, p, q, suffix) -> Some (e :: prefix, p, q, suffix)
+       | None -> None)
+  ;;
+
   let rec canon_base base =
     match base with
     | Top | Bottom | Prim _ | Flex _ | Rigid _ -> base
     | Union (b1, b2) -> union_base (canon_base b1) (canon_base b2)
     | Shape row ->
       let row = canon_row row in
-      if is_bot_row row then Bottom else Shape row
+      if is_bot_row row
+      then Bottom
+      else (
+        (* A union spread floats OUT of the splat: rightmost-wins merge distributes over
+           union, so [shape(.. ⊕ ..(a|b) ⊕ ..)] = [shape(.. ⊕ ..a ⊕ ..) | shape(.. ⊕ ..b ⊕ ..)].
+           Distributing (recursively, one union spread at a time) keeps every canonical
+           [Shape] free of union spreads — the union lives at the base level instead, where
+           [subtype_base] already handles it (soundly; super-side unions stay conservative). *)
+        match row with
+        | Row_splat { elems } ->
+          (match split_first_union_spread elems with
+           | Some (prefix, p, q, suffix) ->
+             let branch b = canon_base (Shape (Row_splat { elems = prefix @ (Spread b :: suffix) })) in
+             union_base (branch p) (branch q)
+           | None -> Shape row)
+        | Row_simple _ -> Shape row)
 
   and canon_row row =
     match row with

@@ -17,6 +17,18 @@ module Row_help = struct
   (* Substitute EVERY spread variable (and type variable) by its current solution. *)
   let solve_all (row : Row.t) env : Row.t = Env.resolve_row env row
 
+  (* A row carries a UNION SPREAD when a splat element is a [Spread (Union …)] — canon
+     leaves one only when it cannot be flattened (a union of a shape with an opaque leaf, or
+     of shapes that stay a union at the base level).  Such a row denotes a base-level union
+     of rows, so it must be decided at the base level, not projected field-by-field. *)
+  let has_union_spread (r : Row.t) =
+    match r with
+    | Row.Row_simple _ -> false
+    | Row.Row_splat { elems } ->
+      List.exists elems ~f:(fun (Row.Splat_elem.Spread b) ->
+        match b with Base.Union _ -> true | _ -> false)
+  ;;
+
   (* The row a base bound denotes: a shape's row, or the bottom row for [Bottom].  A
      type parameter's bounds are well-formed shapes / bottom, so anything else is an
      invariant violation. *)
@@ -224,9 +236,17 @@ let rec subtype_base ~(sub : Base.t) ~(super : Base.t) (env : Env.t) : Env.t * P
 
 (* == Rows ================================================================== *)
 and subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
-  match sub, super with
-  (* -- Simple rows --------------------------------------------------------- *)
-  | Row.Row_simple sub, Row.Row_simple super -> subrow_simple ~sub ~super env
+  if Row_help.has_union_spread sub || Row_help.has_union_spread super
+  then
+    (* a union spread denotes a base-level union of rows; decide it at the base level, where
+       [subtype_base] distributes it via canon and handles unions soundly (conjunctive on the
+       sub side, disjunctive on the super side).  Canon makes the shapes union-free before they
+       re-enter [subrow], so this recursion is well-founded. *)
+    subtype_base ~sub:(Base.canon (Base.shape sub)) ~super:(Base.canon (Base.shape super)) env
+  else (
+    match sub, super with
+    (* -- Simple rows --------------------------------------------------------- *)
+    | Row.Row_simple sub, Row.Row_simple super -> subrow_simple ~sub ~super env
   | Row_simple _, Row_splat _ | Row_splat _, Row_simple _ | Row_splat _, Row_splat _ ->
     let sub_spread_vars = Row.topo_spread_vars sub
     and super_spread_vars = Row.topo_spread_vars super in
@@ -238,7 +258,7 @@ and subrow ~(sub : Row.t) ~(super : Row.t) (env : Env.t) : Env.t * Prop.t =
     then subrow_infer_sub ~sub sub_spread_vars ~super env
     else if super_has_spread_var
     then subrow_infer_super ~sub ~super super_spread_vars env
-    else subrow_splat ~sub ~super env
+    else subrow_splat ~sub ~super env)
 
 (* == Rows splats =========================================================== *)
 
@@ -821,10 +841,18 @@ and subrow_infer_sub_super
        concrete, then solve this side against it.  Sound but the cross-side
        ?ρ_sub ↔ ?ρ_super coupling is dropped. *)
     let env, prop_sub =
-      subrow_infer_sub ~sub sub_spread_vars ~super:(Row_help.solve_all super env) env
+      let super' = Row_help.solve_all super env in
+      (* if the resolved super is a union of rows, decide [sub <: super'] at the base level
+         (disjunctively) rather than projecting the union spread per-label *)
+      if Row_help.has_union_spread super'
+      then subtype_base ~sub:(Base.shape sub) ~super:(Base.canon (Base.shape super')) env
+      else subrow_infer_sub ~sub sub_spread_vars ~super:super' env
     in
     let env, prop_super =
-      subrow_infer_super ~sub:(Row_help.solve_all sub env) ~super super_spread_vars env
+      let sub' = Row_help.solve_all sub env in
+      if Row_help.has_union_spread sub'
+      then subtype_base ~sub:(Base.canon (Base.shape sub')) ~super:(Base.shape super) env
+      else subrow_infer_super ~sub:sub' ~super super_spread_vars env
     in
     env, Prop.conj prop_sub prop_super
 

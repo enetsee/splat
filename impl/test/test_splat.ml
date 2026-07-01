@@ -991,10 +991,11 @@ let param_tests =
       "bound-only label is discovered"
       (Row.splat [ sp "a"; sp "b" ])
       (Row.splat [ sp "a"; sp "g" ])
-  ; (* (c) a covariant spread var with two distinct lower shapes must resolve to a single
-       well-formed row (Row.join), not Spread (Union (Shape, Shape)). *)
+  ; (* (c) a covariant spread var with two INCOMPARABLE lower shapes now resolves to the
+       PRECISE union of shapes (via [Base.join] + canon distribution), not the lossy
+       single-row [Row.join].  Checked against the ground-truth denotation oracle. *)
     Alcotest.test_case
-      "spread var with 2 distinct lowers stays a single row"
+      "spread var with 2 distinct lowers resolves to the precise union"
       `Quick
       (fun () ->
          let v, env = Env.fresh_ty_var Env.empty in
@@ -1011,12 +1012,31 @@ let param_tests =
              (Base.shape (Row.closed [ "y", Field_desc.req Base.bool ]))
          in
          let env = { env with Env.ty_var } in
-         match
-           Env.resolve_row env (Row.splat [ Row.Splat_elem.spread (Base.flex v) ])
-         with
-         | Row.Row_simple _ -> ()
-         | Row.Row_splat _ ->
-           Alcotest.fail "multi-lower spread var resolved to a union row")
+         (* read the solution out as a base (wrap + canon), which distributes the union *)
+         let solved =
+           Base.canon
+             (Base.shape
+                (Env.resolve_row env (Row.splat [ Row.Splat_elem.spread (Base.flex v) ])))
+         in
+         let precise =
+           Base.union
+             (shape [ "x", Field_desc.req Base.nat ])
+             (shape [ "y", Field_desc.req Base.bool ])
+         in
+         (* the old lossy [Row.join] result {x:opt nat, y:opt bool} — wrongly admits {} *)
+         let lossy = shape [ "x", Field_desc.opt Base.nat; "y", Field_desc.opt Base.bool ] in
+         Alcotest.(check bool)
+           "distributes to a Union"
+           true
+           (match solved with Base.Union _ -> true | _ -> false);
+         Alcotest.(check bool)
+           "= the precise union (denotation)"
+           true
+           (gsub solved precise && gsub precise solved);
+         Alcotest.(check bool)
+           "STRICTLY more precise than the old Row.join"
+           false
+           (gsub lossy solved))
   ]
 ;;
 
@@ -1229,6 +1249,82 @@ let canon_spread_tests =
         "= inlining the inner splat"
         (Row.to_string (Row.canon inner))
         (Row.to_string r))
+  ; (* A union spread floats OUT of the splat: [{a:nat} ⊕ ({b:bool} | {b:nat})]
+       canonicalises to the precise top-level union [{a:nat,b:bool} | {a:nat,b:nat}] —
+       rightmost-wins merge distributes over union.  Checked against the ground oracle. *)
+    Alcotest.test_case "canon distributes a union spread out of a splat" `Quick (fun () ->
+      let sa = Row.Splat_elem.spread (shape [ "a", Field_desc.req Base.nat ]) in
+      let ubc =
+        Base.union
+          (shape [ "b", Field_desc.req Base.bool ])
+          (shape [ "b", Field_desc.req Base.nat ])
+      in
+      let t = Base.shape (Row.splat [ sa; Row.Splat_elem.spread ubc ]) in
+      let canon_t = Base.canon t in
+      let is_union = match canon_t with Base.Union _ -> true | _ -> false in
+      (* the precise distributed form *)
+      let precise =
+        Base.union
+          (shape [ "a", Field_desc.req Base.nat; "b", Field_desc.req Base.bool ])
+          (shape [ "a", Field_desc.req Base.nat; "b", Field_desc.req Base.nat ])
+      in
+      (* the lossy field-join [{a:nat, b: opt(bool|nat)}] — what [Row.join] would give;
+         it wrongly admits [{a:nat}] (b absent) *)
+      let lossy =
+        shape
+          [ "a", Field_desc.req Base.nat
+          ; "b", Field_desc.opt (Base.union Base.bool Base.nat)
+          ]
+      in
+      Alcotest.(check bool) "distributes to a top-level Union" true is_union;
+      Alcotest.(check bool)
+        "= the precise distributed union (denotation)"
+        true
+        (gsub canon_t precise && gsub precise canon_t);
+      Alcotest.(check bool) "precise ⊆ the lossy field-join" true (gsub canon_t lossy);
+      Alcotest.(check bool)
+        "distribution is STRICTLY more precise than the field-join"
+        false
+        (gsub lossy canon_t);
+      Alcotest.(check bool)
+        "canon idempotent on the union spread"
+        true
+        (String.equal (Base.to_string canon_t) (Base.to_string (Base.canon canon_t))))
+  ; (* End-to-end soundness differential: random shapes AND union-spread bases fed to the real
+       engine ([tell_subtype]) must never accept something the ground denotation rejects, and
+       must never crash (union spreads flow through canon distribution + the base/row routing). *)
+    Alcotest.test_case
+      "union-spread subtyping: sound + crash-free over 4000 random queries"
+      `Quick
+      (fun () ->
+         Random.init 1234;
+         let labs = [| "a"; "b"; "c" |]
+         and prims = [| Base.nat; Base.bool; Base.top |] in
+         let rand_field () =
+           ( labs.(Random.int 3)
+           , (if Random.bool () then Field_desc.req else Field_desc.opt) prims.(Random.int 3) )
+         in
+         let rec mkf n = if n = 0 then [] else rand_field () :: mkf (n - 1) in
+         let rand_shape () = shape (mkf (1 + Random.int 2)) in
+         let rand_us () =
+           Base.shape
+             (Row.splat
+                [ Row.Splat_elem.spread (rand_shape ())
+                ; Row.Splat_elem.spread (Base.union (rand_shape ()) (rand_shape ()))
+                ])
+         in
+         let rand_base () = if Random.int 3 = 0 then rand_us () else rand_shape () in
+         let unsound = ref 0
+         and crashes = ref 0 in
+         for _ = 1 to 4000 do
+           let sub = rand_base ()
+           and super = rand_base () in
+           match (try `R (holds ~sub ~super) with _ -> `C) with
+           | `C -> incr crashes
+           | `R e -> if e && not (gsub (Base.canon sub) (Base.canon super)) then incr unsound
+         done;
+         Alcotest.(check int) "no crashes" 0 !crashes;
+         Alcotest.(check int) "no unsound acceptances" 0 !unsound)
   ]
 ;;
 
